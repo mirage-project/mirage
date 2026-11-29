@@ -38,7 +38,9 @@
 // stage st, piece at, 272 + 4 (2 st + at) a W2 stage's h_q scales. T > 8:
 // the accumulators take 2 ACC_STAGES T columns (T = 16: 0..127, 32:
 // 0..191), x_q's scale chunks move past the h_q scales (TM_ZQ); the epilogues
-// drain T columns.
+// drain T columns. T < 8 (a layer of 1, 2 or 4 tokens): the MMA's N is TW = 8
+// (config.cuh), a slot's h_q box of 8 rows also covers the next slots' rows,
+// whose accumulator columns no epilogue reads.
 #pragma once
 #include "../core.cuh"
 #include "act_quant.cuh"   // x_q's layout, xq_exponent, bf16r
@@ -111,7 +113,7 @@ struct Slots : ExpertSlots<HQ_,
 // 72, between the accumulators and the weight scales; T > 8: past the h_q
 // scales)
 constexpr int TM_HQ = T == 64 ? TM_W13_SF + 4 * 2 * SMAX : 272;
-constexpr int TM_ZQ = T == 8 ? 72 : TM_HQ + 4 * 2 * SMAX;
+constexpr int TM_ZQ = T <= 8 ? 72 : TM_HQ + 4 * 2 * SMAX;
 
 template <class RES>
 struct Smem {
@@ -122,7 +124,7 @@ struct Smem {
   static constexpr int BYTES = OFF_ACC + 128 * T * 4;
   static_assert(RES::KT_LAT * SF_CHUNK <= OFF_WSF,
                 "the x_q scale chunks in the ring area");
-  static_assert(T == 8
+  static_assert(T <= 8
                     ? 72 + 4 * RES::KT_LAT <= 232 && 272 + 4 * 2 * SMAX <= 512
                     : 2 * ACC_STAGES * T <= TM_W13_SF &&
                           TM_W13_SF + 4 * 2 * SMAX <= TM_HQ &&
@@ -159,7 +161,7 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE,
                      sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK,
                      hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
-      mbar_expect(full, na * (8192 + SF_CHUNK + T * 128 + SF_CHUNK));
+      mbar_expect(full, na * (8192 + SF_CHUNK + TW * 128 + SF_CHUNK));
       if (na == 2) {
         tma3(&maps.m[RES::W2X2], full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
         tma3(&maps.m[RES::W2SFX2], full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
@@ -218,7 +220,7 @@ __device__ __forceinline__ void
     issue_w2_job(uint32_t base, uint32_t tb, int iss, int &g, int a) {
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
   uint32_t const acc =
-      tb + T * a + ACC_STAGES * T * iss; // (T = 8: 8 a + 32 iss)
+      tb + TW * a + ACC_STAGES * TW * iss; // (T = 8: 8 a + 32 iss)
   bool first = true;
   for (int s = 0; s < NST; s++, g++) {
     bool const mine = (s & 1) == iss;
@@ -241,7 +243,8 @@ __device__ __forceinline__ void
         cp_sf(sfb, base + Smem<RES>::OFF_HSF + (st * 2 + at) * SF_CHUNK);
       }
       uint64_t const dw = mkdesc(base + st * FSTAGE + at * 16384);
-      uint64_t const db = mkdesc(base + st * FSTAGE + W_STAGE + at * (T * 128));
+      uint64_t const db =
+          mkdesc(base + st * FSTAGE + W_STAGE + at * (TW * 128));
       if (one) {
         mma_mx(acc, dw, db, idesc_mx(0), first ? 0u : 1u, sfa, sfb);
         mma_mx(acc, dw + 2, db + 2, idesc_mx(1), 1u, sfa, sfb);
@@ -472,7 +475,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                     par = (ACC_STAGES == 4 ? (wtt >> 2) : acc_round(wtt)) & 1,
                     w = e.a + item, slot = w / OT2, ot = w - slot * OT2,
                     nt = ntok_s[slot];
-          float v[T];
+          float v[TW];
           int const row = drain_acc(tb, a, par, v); // both issuers' halves
           for (int i = 0; i < nt; i++) {
             int const e_ = start_s[slot] + i; // the slot's i-th routing entry
@@ -491,7 +494,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         int const slot = e.a, mt = e.b,
                   a = ACC_STAGES == 4 ? (wtt0 & 3) : acc_slot(wtt0),
                   par = (ACC_STAGES == 4 ? (wtt0 >> 2) : acc_round(wtt0)) & 1;
-        float v[T];
+        float v[TW];
         int const row = drain_acc(tb, a, par, v);
         for (int t = 0; t < T; t++) {
           acc_s[row * T + t] = v[t];
@@ -499,11 +502,13 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         asm volatile("bar.sync 1, 128;" ::: "memory");
         if (row < 64) { // a warp's 32 lanes: one 32-feature group of h
           int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
-          // 8 tokens at a time (the registers of 8; T = 8: once, t0 = 0)
+          // 8 tokens at a time (the registers of 8; T <= 8: once, t0 = 0,
+          // its T tokens)
+          constexpr int TQ = T < 8 ? T : 8;
           auto quant8 = [&](int t0) {
-            float h[8], am[8];
+            float h[TQ], am[TQ];
 #pragma unroll
-            for (int t = 0; t < 8; t++) {
+            for (int t = 0; t < TQ; t++) {
               float const gt = fminf(bf16r(acc_s[row * T + t0 + t]), lim);
               float const up = fminf(
                   fmaxf(bf16r(acc_s[(64 + row) * T + t0 + t]), -lim), lim);
@@ -513,11 +518,11 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1)
 #pragma unroll
-              for (int t = 0; t < 8; t++) {
+              for (int t = 0; t < TQ; t++) {
                 am[t] = fmaxf(am[t], __shfl_xor_sync(0xffffffffu, am[t], d));
               }
 #pragma unroll
-            for (int t = 0; t < 8; t++) {
+            for (int t = 0; t < TQ; t++) {
               int const ex = xq_exponent(am[t]), tt = t0 + t;
               buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * T + tt) * IRP + f] =
                   cvt_e4m3_nv(h[t] *
@@ -531,7 +536,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
               }
             }
           };
-          if constexpr (T == 8) {
+          if constexpr (T <= 8) {
             quant8(0);
           } else {
 #pragma unroll 1

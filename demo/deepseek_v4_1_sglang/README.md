@@ -12,9 +12,10 @@ greedy next token.
 | `demo/deepseek_v4_1_moe` | The MoE layer (384 routed experts in MXFP4, top 6, one shared expert; each GPU holds a TP shard of every expert), the Engram gate and the LM head nodes |
 | `demo/deepseek_v4_1_sglang` | The SGLang integration (`dsv41_static_layer.py`, `dsv41_static_hook.py`, `boot/sitecustomize.py`), the checks and the benchmark (`bench/`) |
 
-A decode step of n rows runs the layers of the smallest T in 8, 16, 32 and 64 that holds n rows; the rows past n are idle, as
-SGLang pads a CUDA graph. In a MoE layer a step of 1, 2 or 4 rows runs a build of that many live rows. The static layers serve
-positions up to `DSV41_STATIC_MAX_POS` (default 4607).
+A decode step of n rows runs the layers of the smallest T in 1, 2, 4, 8, 16, 32 and 64 that holds n rows; the rows past n are
+idle, as SGLang pads a CUDA graph. `DSV41_STATIC_T` picks the T beside 8 (default `1,2,4,16,32,64`); without 1, 2 and 4 a step
+of 1, 2 or 4 rows runs the layers of T = 8, the MoE layer in a build of that many live rows. The static layers serve positions
+up to `DSV41_STATIC_MAX_POS` (default 4607).
 
 ## Setup
 

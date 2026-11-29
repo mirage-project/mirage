@@ -68,11 +68,13 @@ __device__ __forceinline__ uint32_t xq_scale_word(int ex) {
 // s4, the task's other lines zeros (T = 8: lines t + 8, t + 16, t + 24), so the
 // T tasks (one per token) write the chunk's 32 lines of 16 B. T = 64: row t is
 // the 4-byte word t / 32 of line t % 32 (the chunk's layout: row r's scales at
-// byte 16 (r % 32) + 4 (r / 32)), the tasks of t < 32 also zero words 2, 3
-constexpr int XQ_LINES = T >= 32 ? 1 : 32 / T;
-static_assert((T == 8 || T == 16 || T == 32 || T == 64) && SF_CHUNK == 32 * 16,
+// byte 16 (r % 32) + 4 (r / 32)), the tasks of t < 32 also zero words 2, 3.
+// T < 8 (the MMA's N is TW = 8): the lines of rows 0 .. 7 only, t + T j for
+// j < 8 / T (rows T .. 7: zeros)
+constexpr int XQ_LINES = T >= 32 ? 1 : T < 8 ? 8 / T : 32 / T;
+static_assert(SF_CHUNK == 32 * 16,
               "xq_scale_line: the T tasks (one per token) write the chunk's "
-              "32 lines of 16 B");
+              "32 lines of 16 B (T < 8: its first 8)");
 __device__ __forceinline__ void xq_scale_line(
     unsigned char *out, int K, int kb, int t, int j, uint32_t s4) {
   if constexpr (T <= 32) {

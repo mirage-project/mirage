@@ -25,7 +25,8 @@ namespace static_mk {
 
 // A stage (ring slot st, its 2 K tiles at = 0, 1):
 //   base + st FSTAGE + 16 KB at            the weight tile: 128 rows x 128 B
-//   base + st FSTAGE + W_STAGE + 1 KB at   the activation tile: T rows x 128 B
+//   base + st FSTAGE + W_STAGE + 1 KB at   the activation tile: TW rows x 128 B
+//                                          (TW: 8 in a layer of T < 8)
 //   base + OFF_WSF + (2 st + at) SF_CHUNK  the weight tile's scale chunk
 //   base + OFF_XSF + (2 st + at) SF_CHUNK  the activation tile's (x_q's)
 // (128-B swizzled boxes, as moe_experts' W13 stages). TMEM: the accumulators
@@ -38,14 +39,14 @@ namespace static_mk {
 constexpr int OFF_XSF = RING_BYTES; // SMAX x 2 activation scale chunks
 constexpr int FP8_SMEM = OFF_XSF + SMAX * 2 * SF_CHUNK;
 constexpr uint32_t FP8_STAGE_TX =
-    2 * (16384 + SF_CHUNK + T * 128 + SF_CHUNK); // the bytes of one stage
+    2 * (16384 + SF_CHUNK + TW * 128 + SF_CHUNK); // the bytes of one stage
 constexpr uint32_t FP8_W_TX =
     2 * (16384 + SF_CHUNK); // a stage's weight bytes alone (x_q made in the
                             // task: fused act_quant, fp8_fused_act)
 constexpr int TM_WSF = TM_W13_SF,
               TM_XSF = TM_WSF + 4 * 2 * SMAX; // (T = 64: 256)
 static_assert(TM_XSF == TM_WSF + 4 * 2 * SMAX && TM_XSF + 4 * 2 * SMAX <= 512 &&
-                  2 * ACC_STAGES * T <= TM_WSF,
+                  2 * ACC_STAGES * TW <= TM_WSF,
               "gemm_fp8_tile: the TMEM columns of the scales, past the "
               "accumulators");
 
@@ -58,7 +59,7 @@ __device__ __forceinline__ uint32_t idesc_mx8(uint32_t sf) {
 struct Fp8Job {
   CUtensorMap const *wmap; // the weight: box {128 B, 128 rows, 2 K tiles}
   CUtensorMap const *wsf;  // its scale chunks [N / 128][K / 128], box 2
-  CUtensorMap const *amap; // x_q: box {128 B, T rows, 2 K tiles}
+  CUtensorMap const *amap; // x_q: box {128 B, TW rows, 2 K tiles}
   CUtensorMap const *asf;  // x_q's scale chunks [K / 128], box 2
   // weight row block, first K tile, stages, K / 128 (the weight's scale chunks
   // per row block), x_q's K tile of the weight's K tile 0 (the row block's
@@ -195,7 +196,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                                              int g,
                                              int a STAGE_STAMP_PARAM) {
   uint32_t const acc =
-      tb + T * a + ACC_STAGES * T * iss; // (T = 8: 8 a + 32 iss)
+      tb + TW * a + ACC_STAGES * TW * iss; // (T = 8: 8 a + 32 iss)
   bool first = true;
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
@@ -213,7 +214,8 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       cp_sf(sfa, base + OFF_WSF + c * SF_CHUNK);
       cp_sf(sfb, base + OFF_XSF + c * SF_CHUNK);
       uint64_t const dw = mkdesc(base + st * FSTAGE + at * 16384),
-                     dx = mkdesc(base + st * FSTAGE + W_STAGE + at * (T * 128));
+                     dx =
+                         mkdesc(base + st * FSTAGE + W_STAGE + at * (TW * 128));
       for (int k = 0; k < 4; k++) {
         mma_mx(acc,
                dw + 2 * k,
@@ -284,7 +286,7 @@ __device__ __noinline__ int
           a STAGE_STAMP_ARG((warp == 1 && stamp) ? stamp + 1 : nullptr));
     }
   } else if (warp >= 2 && warp <= 5) {
-    float v[T];
+    float v[TW];
     int const row = drain_acc<128>(tb, a, par, v);
     int const row0 = j.rb * 128;
     switch (mode) {
@@ -322,7 +324,8 @@ __device__ __noinline__ int
 // task's; their last readers were the SM's earlier MMAs, all done once warps
 // 2..5 drained the previous tile (before barrier 4, which every writer passes
 // first: run_gemm_fp8_tile); the next job's loader refills a slot only
-// after this job's MMAs on it (`empty`). Round r (nst T / 8 rounds): unit u =
+// after this job's MMAs on it (`empty`). Round r (nst T / 8 rounds; T < 8:
+// rounded up, the units past the T tokens skipped): unit u =
 // 256 r + threadIdx.x = token u / (32 nst), columns 8 (u % (32 nst)) .. + 7 of
 // the job (T > 8: the activation tiles T rows of 128 B, the scale lines as
 // xq_scale_line's)
@@ -335,13 +338,19 @@ __device__ __noinline__ int
 template <int P, int KA>
 __device__ __noinline__ void
     fp8_fused_act(float const *part, int c0, int nst, uint32_t base, int g0) {
-  static_assert(T % 8 == 0 && KA % 256 == 0,
+  static_assert(KA % 256 == 0,
                 "fused act_quant: 8 tokens a round, 256 threads, whole stages");
   int const i = threadIdx.x, g8 = 32 * nst; // 8-column units of a token
 #pragma unroll 1
-  for (int r = 0; r < nst * (T / 8); r++) {
+  for (int r = 0; r < (nst * T + 7) / 8; r++) {
     int const u = 256 * r + i, t = u / g8, cg = u - t * g8, kk = cg >> 4,
               jl = cg & 15, st = (g0 + (kk >> 1)) % SMAX;
+    if constexpr (T < 8) { // the last round's units past the T tokens (whole
+                           // 32-column groups: 4 lanes each)
+      if (t >= T) {
+        continue;
+      }
+    }
     float const *const src = part + (size_t)t * KA + c0 + 8 * cg;
     float4 v[P][2];
     bool ok[P] = {};
@@ -395,7 +404,7 @@ __device__ __noinline__ void
     uint32_t const s4 = xq_scale_word<16>(ex); // 16 threads: a K tile
     // K tile kk of the job: stage kk / 2 (ring slot st), tile kk % 2; the
     // 16-B chunk (cg % 16) / 2 of row t, its 8-B half cg % 2
-    uint32_t const tile = base + st * FSTAGE + W_STAGE + (kk & 1) * (T * 128);
+    uint32_t const tile = base + st * FSTAGE + W_STAGE + (kk & 1) * (TW * 128);
     asm volatile("st.shared.v2.b32 [%0], {%1, %2};" ::"r"(
                      tile + t * 128 +
                      ((((cg >> 1) & 7) ^ (T == 8 ? t : (t & 7))) << 4) +
@@ -438,7 +447,7 @@ __device__ __noinline__ void
 // this job's loader fills slots g0 .. g0 + nst - 1 only, and 2 nst <= SMAX
 __device__ __forceinline__ void
     fp8_fused_copy(uint32_t base, int gp, int g0, int nst) {
-  constexpr int TU = 16 * T, SU = TU + 64; // (T = 8: 128, 192)
+  constexpr int TU = 16 * TW, SU = TU + 64; // (T = 8: 128, 192)
   for (int k = threadIdx.x; k < nst * SU; k += 256) {
     int const s = k / SU, r = k - s * SU, a = (gp + s) % SMAX,
               b = (g0 + s) % SMAX; // per stage: 2 tiles (16 T x 16 B), then
@@ -661,7 +670,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                     kb = j.kt0 + kk; // 8 T 16-B chunks of the tile, 32 lines
           uint32_t const src =
               r < TC
-                  ? L.base + st * FSTAGE + W_STAGE + at * (T * 128) +
+                  ? L.base + st * FSTAGE + W_STAGE + at * (TW * 128) +
                         (r >> 3) * 128 +
                         (((r & 7) ^ (T == 8 ? (r >> 3) : ((r >> 3) & 7))) << 4)
                   : L.base + OFF_XSF + (2 * st + at) * SF_CHUNK + 16 * (r - TC);

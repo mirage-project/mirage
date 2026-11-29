@@ -8,7 +8,7 @@ SGLang's layer on the same state. It patches:
                                 of DSV41_STATIC_ROWS live rows
   MQALayer.forward              a decode step of n rows: one launch of the layer of the smallest T >= n (the rows past n idle,
                                 as SGLang pads a CUDA graph) instead of SGLang's attention
-  DeepseekV2MoE.forward         the same for the MoE (n < 8: the build of n live rows, if any)
+  DeepseekV2MoE.forward         the same for the MoE (n < 8 on the layer of T = 8: the build of n live rows, if any)
   HcReadCall.read, run_attn_post, run_moe_post   the streams a static sublayer starts from, and the state it ends with
   EngramHasher.forward, Engram.forward           the step's hash ids, for the kernels before an Engram layer (the attention
                                 kernel looks its n-gram rows up and computes its kv, the MoE kernel gates), and the kernel's R''
@@ -18,7 +18,7 @@ SGLang's layer on the same state. It patches:
 check (DSV41_STATIC_CHECK=1; eager runs): SGLang's layer first, then the static one on the same input; printed by rank 0 for
 DSV41_STATIC_CHECK_STEPS steps: the static outputs' relRMS against SGLang's. DSV41_STATIC_KEEP=sgl (the default in check mode)
 passes SGLang's output on, static the static layer's.
-Env: DSV41_STATIC_ATTN, DSV41_STATIC_MOE, DSV41_STATIC_T (default 16,32,64), DSV41_STATIC_ROWS (default 1,2,4),
+Env: DSV41_STATIC_ATTN, DSV41_STATIC_MOE, DSV41_STATIC_T (default 1,2,4,16,32,64), DSV41_STATIC_ROWS (default 1,2,4),
 DSV41_STATIC_CKPT (a directory with inference/config.json and the shards, default the server's model path),
 DSV41_STATIC_OUT (build directory), DSV41_STATIC_MAX_POS (the largest position, default 4607), DSV41_STATIC_ROOT,
 DSV41_STATIC_CHECK, DSV41_STATIC_CHECK_STEPS, DSV41_STATIC_KEEP.
@@ -58,17 +58,18 @@ HEAD = ATTN is None and MOE is None
 ROWS = sorted({int(x) for x in os.environ.get("DSV41_STATIC_ROWS", "1,2,4").split(",") if x.strip()})
 assert all(0 < r < 8 for r in ROWS), f"DSV41_STATIC_ROWS {ROWS}: live-row builds below T"
 SMALL = bool(ROWS)
-# DSV41_STATIC_T: the static layers also of these T (GLM-5.3-Flash's way, #821): a decode step of n > 8 rows runs the layers of
+# DSV41_STATIC_T: the static layers also of these T (GLM-5.3-Flash's way, #821): a decode step of n rows runs the layers of
 # the smallest T >= n, the rows past n idle (padded as SGLang pads a CUDA graph, StepTables.fill); the same weights, each T its
-# own kernels, buffers and exchange regions (dsv41_static_layer.layer_module: the modules of that T)
-TS = sorted({int(x) for x in os.environ.get("DSV41_STATIC_T", "16,32,64").split(",") if x.strip()})
-assert all(t in (16, 32, 64) for t in TS), f"DSV41_STATIC_T {TS}: of 16, 32, 64"
-_STATE_SETS = {}   # T > 8 -> its state (as _STATE's tables, first, head_moe, head, eg_hosts, ids_pad)
+# own kernels, buffers and exchange regions (dsv41_static_layer.layer_module: the modules of that T). 1, 2, 4: a small step's
+# own layers (attention and MoE of that many rows) in place of the 8-row ones with idle rows
+TS = sorted({int(x) for x in os.environ.get("DSV41_STATIC_T", "1,2,4,16,32,64").split(",") if x.strip()})
+assert all(t in (1, 2, 4, 16, 32, 64) for t in TS), f"DSV41_STATIC_T {TS}: of 1, 2, 4, 16, 32, 64"
+_STATE_SETS = {}   # T != 8 -> its state (as _STATE's tables, first, head_moe, head, eg_hosts, ids_pad)
 
 
 def _T_of(rows: int):
     """The T of the layers a decode step of `rows` rows runs on (the smallest T >= rows), or None"""
-    return next((t for t in [T] + TS if rows <= t), None)
+    return next((t for t in sorted([T] + TS) if rows <= t), None)
 
 
 def _pick(sub, rows: int):
@@ -84,9 +85,12 @@ def _set(tok: int) -> dict:
 
 def _ok_rows(rows: int) -> bool:
     """A decode step of this many rows runs the static layers: T, or with DSV41_STATIC_ROWS (and not in check mode) 1 .. T;
-    with DSV41_STATIC_T up to its largest T (check mode: exactly one of them)."""
-    return rows == T or (SMALL and not CHECK and 0 < rows < T) or \
-        (T < rows <= (TS[-1] if TS else 0) and (not CHECK or rows in TS))
+    with DSV41_STATIC_T up to its largest T, on the layers of the smallest T that holds the rows (check mode: exactly one of
+    them)."""
+    t = _T_of(rows)
+    if t is None or rows <= 0:
+        return False
+    return rows == t or (not CHECK and (t != T or SMALL or (bool(TS) and TS[0] < T)))
 
 
 KEEP = os.environ.get("DSV41_STATIC_KEEP", "sgl" if CHECK else "static")
@@ -140,7 +144,8 @@ def _build_set(self, Lm, S: dict, layers: list, cfg: dict, ckpt: str, rank: int,
     tag = "" if tok == T else f" (T {tok})"
     sources = Lm.Sources(cfg)
     attn_pool = Lm.ExchangePool(_STATE["tp_group"], dev, len(layers))
-    moe_pool = Lm.ExchangePool(_STATE["tp_group"], dev, len(layers) * (1 + (len(ROWS) if tok == T else 0)))   # (+ the
+    live = [r for r in ROWS if _T_of(r) == T] if tok == T else []   # (a step of r rows with layers of its own T: no build)
+    moe_pool = Lm.ExchangePool(_STATE["tp_group"], dev, len(layers) * (1 + len(live)))   # (+ the
     # live-row variants)
     self._dsv41_pools = self._dsv41_pools + (attn_pool, moe_pool)   # the exchange regions: alive as long as the layers
     caps = {r: max(((MAX_POS + 1) // r + 255) // 256 * 256, 512) for r in set(cfg["compress_ratios"]) if r in (1, 2)}   # (the
@@ -212,14 +217,14 @@ def _build_set(self, Lm, S: dict, layers: list, cfg: dict, ckpt: str, rank: int,
                 sm.eg_mod = layers[L + 1].engram
                 _put(layers[L + 1].engram, "_dsv41_moe", tok, sm)
                 _log(f"MoE L{L}{tag}: layer {L + 1}'s Engram gate in its kernel")
-            for r in (ROWS if tok == T else ()):   # its decode builds of r live rows, the same tensors
+            for r in live:   # its decode builds of r live rows, the same tensors
                 vpool = pool
                 if head:
                     vpool = Lm.ExchangePool(_STATE["tp_group"], dev, 1)
                     self._dsv41_pools = self._dsv41_pools + (vpool,)
                 sm.variants[r] = sm.rows_variant(r, vpool)
-            if ROWS and L == 0 and tok == T:
-                _log(f"MoE: decode builds of {ROWS} live rows beside the {T}-row one")
+            if live and L == 0:
+                _log(f"MoE: decode builds of {live} live rows beside the {T}-row one")
             _OUTS.add(sm.w["y"].data_ptr())
             _log(f"MoE L{L}{tag} ready, shared expert TP1 {getattr(lay.mlp, '_shared_expert_tp1', '?')}, "
                  f"{torch.cuda.mem_get_info()[0] / 2**30:.1f} GB free")
@@ -269,7 +274,7 @@ def _attn_forward(self, x, positions, forward_batch, x_quant=None, defer_all_red
     if st is None or not _active():
         return _orig_attn(self, x, positions, forward_batch, x_quant, defer_all_reduce)
     mode, rows = forward_batch.forward_mode, x.shape[0]
-    sd = _pick(self, rows) if mode.is_decode() and rows > T else st   # (the layer of the smallest T >= rows)
+    sd = _pick(self, rows) if mode.is_decode() and _T_of(rows) not in (T, None) else st   # (the layer of the smallest T >= rows)
     if sd is not None and mode.is_decode() and _ok_rows(rows) and defer_all_reduce:
         st, S = sd, _set(sd.T)
         if st.layer == S["first"]:
@@ -302,7 +307,7 @@ def _attn_forward(self, x, positions, forward_batch, x_quant=None, defer_all_red
 def _moe_forward(self, hidden_states, forward_batch=None, *args, **kwargs):
     st = getattr(self, "_dsv41", None)
     rows = hidden_states.shape[0]
-    if st is not None and rows > T:   # (the layer of the smallest T >= rows)
+    if st is not None and _T_of(rows) not in (T, None):   # (the layer of the smallest T >= rows)
         st = _pick(self, rows)
     if st is None or not _active() or forward_batch is None or not forward_batch.forward_mode.is_decode() or \
             not _ok_rows(rows):
@@ -467,7 +472,7 @@ def _read(self, residual, norm, quant_format="", post_residual_addition=None):
     st = getattr(sub, "_dsv41", None)
     if st is not None and isinstance(state, _bd.ReadState) and self.batch.forward_mode.is_decode() and \
             _ok_rows(state.streams.shape[0]):
-        if state.streams.shape[0] > T:   # (DSV41_STATIC_T)
+        if _T_of(state.streams.shape[0]) != T:   # (DSV41_STATIC_T)
             st = _pick(sub, state.streams.shape[0])
         st.R = state.streams
     return x, state

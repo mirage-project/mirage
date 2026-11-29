@@ -78,7 +78,7 @@ try:
 except ImportError:
     from weights import checkpoint_reader, download_layer, layer_tensors, model_config, variant_of    # as a script
 
-T = int(os.environ.get("STATIC_TOKENS", "8"))   # tokens (rows) per step: the kernel's T (8, 16, 32 or 64)
+T = int(os.environ.get("STATIC_TOKENS", "8"))   # tokens (rows) per step: the kernel's T (1, 2, 4, 8, 16, 32 or 64)
 HID, QL, D, W, OL, NC = 5120, 1280, 512, 128, 1024, 512   # dim, q_lora_rank, head_dim, window, o_lora_rank, top-k
 # the MoE demo of this module's T. A process with layers of several T has one copy of the demos per T > 8
 # (dsv41_static_layer._load_copy: sys.modules["deepseek_v4_1_moe.demo_t<T>"]), and the package's module is T = 8's, so an
@@ -487,7 +487,9 @@ GOLDEN_T = 8   # the golden cases' rows (8 requests a step)
 
 def rep(v: torch.Tensor) -> torch.Tensor:
     """A golden tensor of GOLDEN_T rows as T rows (T > 8: the step's 8 requests T / 8 times, each copy its own cache
-    rows; every row is checked against the golden)."""
+    rows; every row is checked against the golden; T < 8: the step's first T requests)."""
+    if T < v.shape[0]:
+        return v[:T]
     return v if v.shape[0] == T else v.repeat((T // v.shape[0],) + (1,) * (v.dim() - 1))
 
 

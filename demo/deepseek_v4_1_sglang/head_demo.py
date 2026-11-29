@@ -19,7 +19,7 @@ import sys
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-T = int(os.environ.get("STATIC_TOKENS", "8"))   # tokens (rows) per step: the kernel's T (8, 16, 32 or 64)
+T = int(os.environ.get("STATIC_TOKENS", "8"))   # tokens (rows) per step: the kernel's T (1, 2, 4, 8, 16, 32 or 64)
 HID = 5120
 # the MoE demo of this module's T: set by its loader (dsv41_static_layer._head_demo) to the copy of the same T, else the
 # package's (a process of one T); as deepseek_v4_1_csa2.demo.MOE_DEMO

@@ -422,8 +422,8 @@ class StaticAttn(MhcMixin):
         flags = list(FLAGS)
         # a token with at most 512 compressed positions (the top-k's KTOP) takes every position: indexer_topk writes the list
         # at once and indexer_score's tasks compute nothing (tasks/indexer_*.cuh). The index layers but the candidate source
-        # (full_r1, layer 20: its top-k reads the scores for its candidate blocks)
-        if self.variant in ("full_r2", "reindex") and T >= 16:
+        # (full_r1, layer 20: its top-k reads the scores for its candidate blocks). Not at T = 8
+        if self.variant in ("full_r2", "reindex") and (T >= 16 or T < 8):
             flags.append("-DIDX_SKIP")
         # the node buffers are torch tensors the kernel writes to: they must stay referenced as long as the layer runs
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool)

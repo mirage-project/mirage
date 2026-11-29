@@ -15,7 +15,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--tp", type=int, default=4)
-    ap.add_argument("--bs", type=int, default=8, help="requests: decode steps of this many rows (8, 16, 32 or 64 in check mode)")
+    ap.add_argument("--bs", type=int, default=8, help="requests: decode steps of this many rows (1, 2, 4, 8, 16, 32 or 64 in check mode)")
     ap.add_argument("--steps", type=int, default=6, help="new tokens")
     ap.add_argument("--prompt-words", type=int, default=0, help="filler words before the task: longer contexts")
     ap.add_argument("--max-total-tokens", type=int, default=65536)
