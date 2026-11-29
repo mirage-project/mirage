@@ -16,8 +16,8 @@
 //       tensor name) or b:<buffer slot>+<byte offset>.
 //     kind and dims: bf16 <rows> <K> <box rows> | wblk <pieces> <box pieces> |
 //       wblk8 <pieces> <box pieces> | sf <chunks> <box chunks> |
-//       act8 <K bytes> <rows> |
-//       act8kt <K bytes> <rows> <K tiles>
+//       act8 <K bytes> <rows> | act8kt <K bytes> <rows> <K tiles> |
+//       w8kt <K bytes> <rows> <K tiles>
 // The node output buffers are allocated first, then the scratch buffers, then
 // the counters and the time stamps. Keep this order: the buffers' addresses
 // decide where they fall in L2, and a different order makes the layer slower.
@@ -67,7 +67,10 @@ struct BufReset {
   size_t stride = 0; // STATIC_NO_START_BARRIER: the second set's offset
 };
 struct GpuState {
-  G g;       // the kernel's parameter g (by value)
+  G g; // the kernel's parameter g (by value)
+#ifdef STATIC_NO_START_BARRIER
+  G g1; // the kernel's second G (g1_of)
+#endif
   Maps maps; // the kernel's parameter maps (__grid_constant__)
   std::vector<BufReset>
       resets; // every buffer filled before each launch (static_host_reset)
@@ -145,14 +148,19 @@ static void
                                 CU_TENSOR_MAP_L2_PROMOTION_NONE,
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
-// e4m3 [rows, Kb] as {128, rows, Kb / 128}; box {128, TW, nkt}: nkt K tiles of
-// TW rows (the tokens of a step: the MMA's N; T < 8: the rows past the tensor's
-// T are outside it and read as 0)
-static void map_act8_kt(
-    CUtensorMap *m, void *base, uint64_t Kb, uint64_t rows, uint32_t nkt) {
+// e4m3 [rows, Kb] as {128, rows, Kb / 128}; box {128, box_rows, nkt}: nkt K
+// tiles of box_rows rows (act8kt: TW rows, the tokens of a step: the MMA's N;
+// T < 8: the rows past the tensor's T are outside it and read as 0; w8kt: 128
+// rows of an e4m3 weight)
+static void map_act8_kt(CUtensorMap *m,
+                        void *base,
+                        uint64_t Kb,
+                        uint64_t rows,
+                        uint32_t nkt,
+                        uint32_t box_rows = (uint32_t)TW) {
   cuuint64_t gd[3] = {128, rows, Kb / 128};
   cuuint64_t gs[2] = {Kb, 128};
-  cuuint32_t bd[3] = {128, (cuuint32_t)TW, nkt}, es[3] = {1, 1, 1};
+  cuuint32_t bd[3] = {128, box_rows, nkt}, es[3] = {1, 1, 1};
   MKS_CU(cuTensorMapEncodeTiled(m,
                                 CU_TENSOR_MAP_DATA_TYPE_UINT8,
                                 3,
@@ -166,11 +174,17 @@ static void map_act8_kt(
                                 CU_TENSOR_MAP_L2_PROMOTION_NONE,
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
-// e4m3 [rows, Kb]; box {128, TW} (TW rows: the tokens of a step, as above)
-static void map_act8(CUtensorMap *m, void *base, uint64_t Kb, uint64_t rows) {
+// e4m3 [rows, Kb]; box {128, TW} (TW rows: the tokens of a step, as above), or
+// {128, box_rows} (act8r: DeepSeek-V4.1's swiglu_moe_experts at T >= 32, 1 row
+// for tile::gather4 or a vslot's rows)
+static void map_act8(CUtensorMap *m,
+                     void *base,
+                     uint64_t Kb,
+                     uint64_t rows,
+                     uint32_t box_rows = (uint32_t)TW) {
   cuuint64_t gd[2] = {Kb, rows};
   cuuint64_t gs[1] = {Kb};
-  cuuint32_t bd[2] = {128, (cuuint32_t)TW}, es[2] = {1, 1};
+  cuuint32_t bd[2] = {128, box_rows}, es[2] = {1, 1};
   MKS_CU(cuTensorMapEncodeTiled(m,
                                 CU_TENSOR_MAP_DATA_TYPE_UINT8,
                                 2,
@@ -289,6 +303,21 @@ static std::vector<std::vector<std::string>>
 // zero-filled, unless `given` has the tensor), graph tensors (from `given`; a
 // host that sets them later may leave them out: nullptr), exchange buffers;
 // their resets into s.resets
+#ifdef STATIC_NO_START_BARRIER
+// g with every two-set buffer and the counters at their second set, from the
+// current g (a rebound buffer has one set)
+static G const &g1_of(GpuState &s) {
+  s.g1 = s.g;
+  for (int i = 0; i < MAX_BUFS; i++) {
+    if (s.g.par_bytes[i] != 0) {
+      s.g1.buf[i] = (char *)s.g.buf[i] + s.g.par_bytes[i];
+    }
+  }
+  s.g1.cnt = s.g.cnt + NCNT;
+  return s.g1;
+}
+#endif
+
 static void build_bufs(GpuState &s,
                        std::map<std::string, void *> const &given,
                        std::map<std::string, std::string> const &args) {
@@ -444,6 +473,12 @@ static void build_map(Maps &maps,
     map_act8(&maps.m[i], p, u(2), u(3));
   } else if (kind == "act8kt" && m.size() == 5) {
     map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4));
+  } else if (kind == "act8r" && m.size() == 5) { // (box rows)
+    map_act8(&maps.m[i], p, u(2), u(3), (uint32_t)u(4));
+  } else if (kind == "act8ktr" && m.size() == 6) { // (K tiles, box rows)
+    map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), (uint32_t)u(5));
+  } else if (kind == "w8kt" && m.size() == 5) {
+    map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 128);
   } else {
     fprintf(stderr,
             "static_host: map.%d: bad declaration (%s, %zu fields)\n",
