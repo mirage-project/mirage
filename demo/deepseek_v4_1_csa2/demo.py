@@ -343,7 +343,18 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
                     lists[sm][i] = (sa, q)
                     on[sm].add(q[0])
         return p
+    # T = 64 without an indexer (sliding window, reuse: sparse_attn not split, no top-k): x's act_quant tasks, which end first,
+    # ahead of sparse_attn's on its SMs (`lead` each: 2). Its ~9 us of loads before it reads q still run while q is computed,
+    # and the other SMs hold 240 tasks in place of 368; there the window's kv_post tasks behind wq_b's, which they delayed
+    # (reuse -2.7 us, sliding window -3.2)
+    xq = [tk for tk in before if names[tk[0]] == "x_q"]
+    lead = len(xq) // n if T == 64 and not first and len(xq) % n == 0 and "iq_part" not in names.values() else 0
+    if lead:
+        before = [tk for tk in before if names[tk[0]] not in ("x_q", "window_cache")] + \
+            [tk for tk in before if names[tk[0]] == "window_cache"]
     lists = [[own[sm]] if sm < n else [first[sm - n]] if sm < m else before[sm - m::sms - m] for sm in range(sms)]
+    for sm in range(n if lead else 0):
+        lists[sm][:0] = xq[sm::n]
     if with_sa:
         for sm in range(n):
             lists[sm].insert(0, first[sm])
@@ -368,9 +379,9 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     wrap = T > 8 and not front and n > 0 and compressed
     if front:
         for i, tk in enumerate(mix + coef):
-            lists[i].insert(0, tk)
+            lists[i].insert(lead, tk)   # (behind x's act_quant tasks there: every other node waits for them)
     elif wrap:
-        put = [0] * sms
+        put = [lead] * sms
         for i, tk in enumerate(mix + coef):
             lists[i % n].insert(put[i % n], tk)
             put[i % n] += 1
