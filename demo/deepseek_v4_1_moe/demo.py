@@ -71,6 +71,7 @@ T = int(os.environ.get("STATIC_TOKENS", "8"))   # tokens (rows) per step: the ke
 HID, E, K, INTER = 5120, 384, 6, 2304   # dim, routed experts, experts per token, expert intermediate
 ROUTE_SCALE, SWIGLU_LIMIT = 1.5, 10.0          # model.py Gate.forward's route_scale; Expert's clamp
 ROUTER_PARTS = 8   # the router's K parts: 5 K tiles of 128 each, a task's K fits the ring's 5 stages
+SHARED_SMS = 28    # (hand_plan, T = 64) the SMs that run the shared expert's tasks before their experts' task
 HQ, HQ_SF = "swiglu_moe_experts.h_q", "swiglu_moe_experts.h_q_scales"   # the expert node's scratch (given: the check reads h_q)
 
 
@@ -203,7 +204,21 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     order = [tk for name in ("pairs", "hs_q", "x_q", "logit_part", "sgu_part", "sd_part") for tk in tasks(name)]
     if T > 8 and len(order) > sms + (sms - 16):   # (T = 64: the front's tasks fill more than two rounds) round robin
         from mirage.mpk import plan_gen
-        return plan_gen.round_robin_plan(mpk, grids)
+        p = plan_gen.round_robin_plan(mpk, grids)
+        # the shared expert's tasks (gate_up, the SwiGLU act_quant, down) wait for each other until ~25 us and, dealt round
+        # robin, stand before the experts' task on 140 of the 148 SMs. On the last SHARED_SMS SMs only, in turn, the other
+        # SMs open the experts' queue when the routing is there (the layer -3.2 .. -3.9 us)
+        ex = next(idx for idx, name in names.items() if name == "routed_rows")
+        shared = [idx for name in ("sgu_part", "hs_q", "sd_part") for idx in names if names[idx] == name]
+        hosts = list(range(sms - min(SHARED_SMS, sms), sms))
+        for lists in p["lists"]:
+            moved = [tk for idx in shared for lst in lists for tk in lst if tk[0] == idx]
+            for lst in lists:
+                lst[:] = [tk for tk in lst if tk[0] not in shared]
+            for i, tk in enumerate(moved):
+                lst = lists[hosts[i % len(hosts)]]
+                lst.insert(next(j for j, t2 in enumerate(lst) if t2[0] == ex), tk)
+        return p
     # more tasks than SMs: the last ones behind the first short tasks that do not wait for them (x_q's, the router's)
     assert len(order) <= sms + (sms - 16), f"{len(order)} tasks, {sms} SMs"
     ex = next(idx for idx, name in names.items() if name == "routed_rows")
