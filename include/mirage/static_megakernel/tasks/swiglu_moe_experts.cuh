@@ -364,11 +364,18 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       while (e.kind != QE_END) {
         QueueEntry en;
         if (e.kind == QE_W2) {
-          int const idx1 = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
+          // T = 1: the next entry is taken behind this one's loads (they wait
+          // for the slot's h_q). Taken before them, an SM that reaches the
+          // queue early holds two W2 entries (3-4 tiles) through the W13
+          // phase while the SMs behind the shared expert find it empty
+          int const idx0 =
+              T == 1 ? 0 : (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
           int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
           for (int i = 0; i < e.b; i++) {
             load_w2_job<RES>(maps, g, base, gl, 0, slot, ex, ot0 + i, chk);
           }
+          int const idx1 =
+              T == 1 ? (int)atom_inc_lane0(g.cnt + RES::W2NEXT) : idx0;
           entry_of(idx1, en);
           publish(en, qn + 1);
         } else {
