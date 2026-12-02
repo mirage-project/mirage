@@ -595,15 +595,35 @@ int TaskRegister::register_paged_attention_task(
   // params[3]: rotary_emd
   // params[4]: max_seq_len
   // params[5]: page_size
-  // params[6]: q_len_override (must be 0 — Eagle3 chain is sm100-only)
-  // params[7]: tail_offset    (must be 0 — Eagle3 chain is sm100-only)
-  // params[8]: group_id
-  // params[9]: page_stride_rows (0 = packed pages)
-  // Fixed 10-param form shared with the sm100 variant.
-  assert(params.size() == 10);
-  assert(params[6] == 0 && params[7] == 0);
-  int group_id = params[8];
-  int page_stride_rows = params[9];
+  // params[6]: q_len_override (optional; sm100-only, must be 0 here)
+  // params[7]: tail_offset    (optional; sm100-only, must be 0 here)
+  // params[8]: rotary_dim     (optional; must be 0 or head_dim here)
+  // params[9]: qk-norm eps as float bits (optional, default 1e-6)
+  // params[10]: window_size   (optional; sm100-only, must be 0 here)
+  // params[11]: has_sink      (optional; sm100-only, must be 0 here)
+  // params[12]: group_id      (optional, default 0)
+  // params[13]: page_stride_rows (optional, 0 = packed pages)
+  // Positions match the sm100 variant: Python emits one packing for every
+  // target_cc, so a field keeps its index even where it is unsupported.
+  assert(params.size() == 6 || params.size() == 8 || params.size() == 10 ||
+         params.size() == 11 || params.size() == 12 || params.size() == 13 ||
+         params.size() == 14);
+  if (params.size() >= 8) {
+    assert(params[6] == 0 && params[7] == 0 &&
+           "q_len_override/tail_offset are not supported on Ampere");
+  }
+  if (params.size() >= 11) {
+    assert(params[10] == 0 && "sliding window is not supported on Ampere");
+  }
+  if (params.size() >= 12) {
+    assert(params[11] == 0 && "attention sinks are not supported on Ampere");
+  }
+  float qk_eps = 1e-6f;
+  if (params.size() >= 10) {
+    memcpy(&qk_eps, &params[9], sizeof(float));
+  }
+  int group_id = (params.size() >= 13) ? params[12] : 0;
+  int page_stride_rows = (params.size() >= 14) ? params[13] : 0;
   std::vector<tb::TBInputOp *> input_ops;
   std::vector<tb::TBInputOp *> output_ops;
   int num_inputs = 7;
@@ -625,6 +645,8 @@ int TaskRegister::register_paged_attention_task(
   int num_kv_heads = params[1];
   int head_dim = output_size / num_q_heads;
   int kv_stride = head_dim * num_kv_heads;
+  assert((params.size() < 9 || params[8] == 0 || params[8] == head_dim) &&
+         "partial RoPE is not supported on Ampere");
   int max_seq_len = params[4];
   int page_size = params[5];
   // Assert that k_cache has the same head_dim
@@ -663,8 +685,8 @@ int TaskRegister::register_paged_attention_task(
   code.e("    task_desc->input_ptrs[4],");
   code.e("    task_desc->input_ptrs[5],");
   code.e("    task_desc->input_ptrs[6],");
-  code.e("    1e-6f,");
-  code.e("    1e-6f);");
+  code.e("    $f,", qk_eps);
+  code.e("    $f);", qk_eps);
   return register_task_variant(TASK_PAGED_ATTENTION_1, code.to_string());
 }
 
