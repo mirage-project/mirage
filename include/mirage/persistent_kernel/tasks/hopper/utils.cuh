@@ -28,10 +28,8 @@ static __device__ __forceinline__ void wg_decrease_regs() {
 // sync inside a warp group
 template <int GROUP_THREADS>
 static __device__ __forceinline__ void wg_sync(uint32_t barrier_id) {
-#if defined(MIRAGE_GRACE_HOPPER) || defined(MIRAGE_GRACE_BLACKWELL)
+#if defined(__CUDA_ARCH__)
   asm volatile("bar.sync %0, %1;\n" ::"r"(barrier_id), "n"(GROUP_THREADS));
-#elif defined(__CUDA_ARCH__)
-  asm volatile("brkpt;\n" ::);
 #endif
 }
 
