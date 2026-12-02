@@ -724,6 +724,14 @@ __device__ __forceinline__ void
                  other_o * ptx_exp2(other_m - m_global);
     }
     o_smem.at(row, col) = bfloat16(o_global / d_global);
+    // store the lse from the combined m and d, one thread per row
+    if (PARTITION_KV && col == 0 && row < num_tokens * NUM_QO_HEADS) {
+      int token_idx = row / NUM_QO_HEADS;
+      int head_idx = row % NUM_QO_HEADS;
+      int offset =
+          head_idx + token_idx * NUM_KV_CHUNKS * NUM_QO_HEADS * NUM_QO_GROUPS;
+      reinterpret_cast<float *>(lse)[offset] = ptx_log2(d_global) + m_global;
+    }
   }
   wg_sync<128>(CONSUMER_WARPGROUP_SYNC_BARRIER_ID);
 
@@ -736,27 +744,6 @@ __device__ __forceinline__ void
     int dst_row = src_row / NUM_QO_PER_KV;
     int dst_col = src_col + (src_row % NUM_QO_PER_KV) * HEAD_DIM;
     o_dmem.at(dst_row, dst_col) = o_smem.at(src_row, src_col);
-  }
-
-  if (PARTITION_KV) {
-#pragma unroll
-    for (int m = 0; m < MMA_ITERS_M; m++) {
-#pragma unroll
-      for (uint32_t j = 0; j < 2; ++j) {
-        int idx = m * 16 + j * 8 + lane_idx / 4;
-        if (idx < (num_tokens * NUM_QO_HEADS)) {
-
-          int token_idx = idx / NUM_QO_HEADS;
-          int head_idx = idx % NUM_QO_HEADS;
-          int offset = head_idx +
-                       token_idx * NUM_KV_CHUNKS * NUM_QO_HEADS * NUM_QO_GROUPS;
-
-          reinterpret_cast<float *>(lse)[offset] =
-              ptx_log2(d[m][j]) + m_local[m][j];
-        }
-      }
-    }
-    wg_sync<128>(CONSUMER_WARPGROUP_SYNC_BARRIER_ID);
   }
 }
 
