@@ -254,12 +254,14 @@ __device__ __noinline__ void linear_kernel(void const *input_ptr,
       auto tCsR_s2g =
           s2g_thr_copy_c.partition_S(sR_init); // sR_init in shared memory
       auto tCcC = s2g_thr_copy_c.partition_S(cta_cC);
-      auto tCpC = make_tensor<bool>(make_shape(size<0>(tCcC), Int<1>{}),
-                                    make_stride(Int<1>{}, Int<0>{}));
+      // one predicate per copied vector: (CPY_M, CPY_N)
+      auto tCpC = make_tensor<bool>(make_shape(size<1>(tCcC), size<2>(tCcC)));
       CUTE_UNROLL
-      for (int i = 0; i < size<0>(tCpC); ++i) {
-        tCpC(i, 0) =
-            elem_less(tCcC(i, 0, 0), shape(D)); // (m,n) 与 shape(m,n) 比
+      for (int im = 0; im < size<1>(tCcC); ++im) {
+        CUTE_UNROLL
+        for (int in = 0; in < size<2>(tCcC); ++in) {
+          tCpC(im, in) = elem_less(tCcC(0, im, in), shape(D));
+        }
       }
 
       if (residual) {
@@ -452,13 +454,6 @@ __device__ __noinline__ void linear_kernel(void const *input_ptr,
       auto tCgC_s2g = s2g_thr_copy_c.partition_D(
           gD); // (CPY, CPY_M, CPY_N) ((_8,_1),_1,_2):((_1,_0),_0,_64)
 
-      auto tCpC_ep = make_tensor<bool>(make_shape(size<0>(tCcC), Int<1>{}),
-                                       make_stride(Int<1>{}, Int<0>{}));
-      CUTE_UNROLL
-      for (int i = 0; i < size<0>(tCpC_ep); ++i) {
-        tCpC_ep(i, 0) = elem_less(tCcC(i, 0, 0), shape(D));
-      }
-
       auto tC_tmp =
           make_tensor_like<T>(tCrC_r2s); // ((_2,_8),_1,_1):((_1,_2),_0,_0)
       cute::copy(tCrC_r2s, tC_tmp);
@@ -486,7 +481,7 @@ __device__ __noinline__ void linear_kernel(void const *input_ptr,
       __syncthreads();
 
       // cute::copy(s2g_tiled_copy_c, tCsC_s2g(_, _, _, 0), tCgC_s2g);
-      cute::copy_if(s2g_tiled_copy_c, tCpC_ep, tCsC_s2g(_, _, _, 0), tCgC_s2g);
+      cute::copy_if(s2g_tiled_copy_c, tCpC, tCsC_s2g(_, _, _, 0), tCgC_s2g);
     } // n_iter < kLoopN 2
   }   // m_iter < LoopM 1
 }
