@@ -370,7 +370,8 @@ cdef extern from "mirage/search/search_c.h" namespace "mirage::search_c":
                            const char * filename,
                            bool verbose,
                            const char * default_config,
-                           bool is_formal_verified)
+                           bool is_formal_verified,
+                           int target_cc)
     
     cdef void cython_to_json(const CppKNGraph *input_graph,
                              const char *filename)

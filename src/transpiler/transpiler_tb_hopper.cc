@@ -889,10 +889,16 @@ CustomOPTranspileResult
   }
 
   bool pipe_tma = !pipeline_inputs.empty();
+  // The producer warpgroup must not run the consumer body.
+  bool need_wg_guard =
+      num_threads > config.num_consumer_wgs * config::NUM_THREADS_PER_GROUP;
+
+  if (pipe_tma || need_wg_guard) {
+    code.e("int warpgroup_id = tb::warpgroup_id();");
+  }
 
   // if there is asyc copy defined
   if (pipe_tma) {
-    code.e("int warpgroup_id = tb::warpgroup_id();");
     if (profiling) {
       code.e("PROFILER_CLOSURE_PARAMS_DECL");
       code.e("PROFILER_INIT(profiler_buffer, warpgroup_id, $, (threadIdx.x % "
@@ -1432,8 +1438,8 @@ CustomOPTranspileResult
   // TODO(intlsy) Remove the loop when `g.forloop_range` is 1
   // TODO(intlsy) Loop unrolling
 
-  if (pipe_tma) {
-    code.e("else {");
+  if (need_wg_guard) {
+    code.e("if (warpgroup_id < $) {", config.num_consumer_wgs);
     // allocate register files for wgmma
     uint32_t mma_reg = config.num_consumer_wgs == 1
                            ? 256
@@ -1521,7 +1527,7 @@ CustomOPTranspileResult
       }
     }
   }
-  if (pipe_tma) {
+  if (need_wg_guard) {
     code.e("}");
   }
 

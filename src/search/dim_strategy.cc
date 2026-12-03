@@ -150,7 +150,20 @@ std::vector<dim3>
     DimStrategy::get_block_dim_cand(std::vector<DTensor> const &tensors,
                                     dim3 grid_dim) {
   std::vector<dim3> cands = config.block_dim_to_explore;
-  cands.push_back({128, 1, 1});
+  // sm90 warp-specializes into 128-thread producer and consumer warpgroups.
+  dim3 default_block_dim =
+      config.target_cc == 90 ? dim3(256, 1, 1) : dim3(128, 1, 1);
+  bool already_a_candidate = false;
+  for (dim3 const &cand : cands) {
+    if (cand.x == default_block_dim.x && cand.y == default_block_dim.y &&
+        cand.z == default_block_dim.z) {
+      already_a_candidate = true;
+      break;
+    }
+  }
+  if (!already_a_candidate) {
+    cands.push_back(default_block_dim);
+  }
   if (config.randomized_branches) {
     std::random_shuffle(cands.begin(), cands.end());
   }

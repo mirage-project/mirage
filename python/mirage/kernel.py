@@ -395,7 +395,10 @@ class KNGraph:
 
     def compile(self, async_=False, **kwargs):
         if self._is_compiled:
-            return self._cached_results
+            if self._cached_results is not None:
+                return self._cached_results
+            # A failed compile is config-specific; retry with the next config.
+            self._is_compiled = False
 
         input_tensors = kwargs.get("inputs", [])
         input_strides = []
@@ -417,11 +420,12 @@ class KNGraph:
                 strides, input_tensors[i].stride()
             )
             input_strides.append(strides)
-        target_cc = kwargs.get(
-            "target_cc",
-            torch.cuda.get_device_properties(0).major * 10
-            + torch.cuda.get_device_properties(0).minor,
-        )
+        target_cc = kwargs.get("target_cc")
+        if target_cc is None:
+            target_cc = (
+                torch.cuda.get_device_properties(0).major * 10
+                + torch.cuda.get_device_properties(0).minor
+            )
         num_warp_groups = kwargs.get("num_warp_groups", 2)
         pipeline_stages = kwargs.get("pipeline_stages", 2)
         # TODO, add profling for Ampere later to show gpu wave
@@ -437,6 +441,18 @@ class KNGraph:
             profiling=profiling,
             enable_online_softmax=enable_online_softmax,
         )
+        if result["code"] == "":
+            # Empty code is a transpiler config error.
+            self._is_compiled = True
+            self._valid_cuda_kernels = False
+            self._cached_results = None
+            self._error_message = "transpiler config error"
+
+            if async_:
+                return Handle([], None)
+            else:
+                return None
+
         if result["max_smem_size"] > get_shared_memory_capacity(target_cc):
             # the transpiled kernel exceeds shared memory limit
             print(
@@ -444,6 +460,7 @@ class KNGraph:
             )
             self._is_compiled = True
             self._valid_cuda_kernels = False
+            self._cached_results = None
             self._error_message = "shared memory usage exceed limit"
 
             if async_:
@@ -558,6 +575,13 @@ class KNGraph:
         save_codes: bool = False,
         is_formal_verified: bool = False,
     ):
+        target_cc = 0
+        if backend == "cuda":
+            device = global_config.gpu_device_id
+            target_cc = (
+                torch.cuda.get_device_properties(device).major * 10
+                + torch.cuda.get_device_properties(device).minor
+            )
         if use_graph_dataset:
             cached_graph = graph_dataset.find(
                 self.cygraph,
@@ -568,12 +592,13 @@ class KNGraph:
                 fmaps=fmaps,
                 franges=franges,
                 backend=backend,
+                target_cc=target_cc,
             )
             if cached_graph is not None:
                 return cached_graph
         if use_cached_graphs:
-            previous_checkpoint = "mirage_cached_mugraphs_{:x}.json".format(
-                self.cygraph.get_owner_independent_hash()
+            previous_checkpoint = "mirage_cached_mugraphs_{:x}_{}.json".format(
+                self.cygraph.get_owner_independent_hash(), target_cc
             )
         else:
             previous_checkpoint = None
@@ -590,6 +615,7 @@ class KNGraph:
             verbose=verbose,
             default_config=config,
             is_formal_verified=is_formal_verified,
+            target_cc=target_cc,
         )
         all_graphs = [KNGraph(g) for g in cygraphs]
         print("Finished search, discovering {} mugraphs ...".format(len(all_graphs)))
@@ -599,10 +625,6 @@ class KNGraph:
             print("Transpiling {} muGraphs ...".format(len(all_graphs)))
             handles = deque()
 
-            target_cc = (
-                torch.cuda.get_device_properties(0).major * 10
-                + torch.cuda.get_device_properties(0).minor
-            )
             if target_cc >= 90:
                 pipeline_stages_list = [2, 3, 4]
                 num_warp_groups_list = [2, 3, 4]
@@ -687,6 +709,10 @@ class KNGraph:
                 print("muGraph {}: profiled performance (ms) = {}".format(idx, perf))
                 if perf < best_perf:
                     best_graph, best_perf = g, perf
+            if best_graph is None:
+                raise RuntimeError(
+                    "superoptimize found no valid mugraph for this GPU"
+                )
             best_graph.backend = "cuda"
             if use_graph_dataset:
                 graph_dataset.store(
@@ -699,6 +725,7 @@ class KNGraph:
                     fmaps=fmaps,
                     franges=franges,
                     backend=backend,
+                    target_cc=target_cc,
                 )
             return best_graph
         elif backend == "nki":
@@ -751,6 +778,7 @@ class KNGraph:
                     fmaps=fmaps,
                     franges=franges,
                     backend=backend,
+                    target_cc=target_cc,
                 )
 
             return best_graph

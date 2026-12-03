@@ -28,6 +28,7 @@ struct GeneratorConfig {
   size_t max_num_threadblock_graph_inputs;
   size_t max_num_threadblock_graph_outputs;
   size_t search_thread;
+  int target_cc;
 
   VerifierType verifier_type;
 
