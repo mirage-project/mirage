@@ -11,6 +11,7 @@ GeneratorConfig GeneratorConfig::get_default_config() {
       3 /* max_num_threadblock_graph_inputs */,
       2 /* max_num_threadblock_graph_outputs */,
       16 /* search_thread */,
+      0 /* target_cc */,
       VerifierType::PROBABILISTIC_VERIFIER,
       {
           type::KN_MATMUL_OP,
@@ -87,6 +88,7 @@ void GeneratorConfig::show() const {
   printf("  max num threadblock graph outputs: %zu\n",
          max_num_threadblock_graph_outputs);
   printf("  search_thread: %zu\n", search_thread);
+  printf("  target cc: %d\n", target_cc);
   printf("  imaps to explore:\n");
   for (auto const &imap : imap_to_explore) {
     printf("    (%d, %d, %d)\n", imap.x, imap.y, imap.z);

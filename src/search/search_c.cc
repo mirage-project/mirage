@@ -25,7 +25,8 @@ int cython_search(mirage::kernel::Graph const *input_graph,
                   char const *filename,
                   bool verbose,
                   char const *default_config,
-                  bool is_formal_verified) {
+                  bool is_formal_verified,
+                  int target_cc) {
   if (filename) {
     std::ifstream generated_graphs_file(filename, std::ifstream::binary);
     if (generated_graphs_file) {
@@ -44,6 +45,7 @@ int cython_search(mirage::kernel::Graph const *input_graph,
   {
     search::GeneratorConfig config =
         search::GeneratorConfig::get_default_config();
+    config.target_cc = target_cc;
     if (default_config != nullptr) {
       if (!strcmp(default_config, "attention")) {
         config.enable_attention_specific_optimization();

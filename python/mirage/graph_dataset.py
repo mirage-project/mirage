@@ -13,6 +13,7 @@ class DatasetEntry:
         fmaps,
         franges,
         backend,
+        target_cc,
     ):
         self.input_graph = input_graph
         self.optimized_graph = optimized_graph
@@ -23,6 +24,7 @@ class DatasetEntry:
         self.fmaps = fmaps
         self.franges = franges
         self.backend = backend
+        self.target_cc = target_cc
 
 
 class GraphDataset:
@@ -30,7 +32,16 @@ class GraphDataset:
         self.dataset = dict()
 
     def find(
-        self, input_graph, imaps, omaps, griddims, blockdims, fmaps, franges, backend
+        self,
+        input_graph,
+        imaps,
+        omaps,
+        griddims,
+        blockdims,
+        fmaps,
+        franges,
+        backend,
+        target_cc,
     ):
         hash_value = input_graph.get_owner_independent_hash()
         if hash_value in self.dataset:
@@ -44,6 +55,7 @@ class GraphDataset:
                     and (e.fmaps == fmaps)
                     and (e.franges == franges)
                     and (e.backend == backend)
+                    and (e.target_cc == target_cc)
                 ):
                     return e.optimized_graph
         return None
@@ -59,6 +71,7 @@ class GraphDataset:
         fmaps,
         franges,
         backend,
+        target_cc,
     ):
         hash_value = input_graph.get_owner_independent_hash()
         new_entry = DatasetEntry(
@@ -71,6 +84,7 @@ class GraphDataset:
             fmaps,
             franges,
             backend,
+            target_cc,
         )
         if hash_value in self.dataset:
             self.dataset[hash_value].append(new_entry)
