@@ -898,9 +898,14 @@ class StaticKernel:
         bound at its capture."""
         self.module.rebind_func(name, int(ptr))
 
-    def launch_stream(self, stream: int, pdl: bool = True):
-        """One launch on the caller's CUDA stream (torch.cuda.current_stream().cuda_stream), capturable in a CUDA graph: a layer
-        built for one GPU with -DSTATIC_RESET_IN_KERNEL, inside another framework's step; pdl: a programmatic launch."""
+    def launch_stream(self, stream: int, pdl: bool = False):
+        """Launch on the caller's CUDA stream; compatible with CUDA graph capture.
+
+        The serving build resets persistent state inside the kernel. Plain launches
+        serialize on one stream. The caller must synchronize uses of the same
+        state across streams, including graph replays. PDL is an explicit opt-in:
+        use it only when previous users of this kernel's state have completed.
+        """
         self.module.launch_stream_func(int(stream), bool(pdl))
 
     def wait(self):

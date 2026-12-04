@@ -13,8 +13,8 @@ with post_attention_layernorm). It patches:
                                     others idle: e.g. bs 3 on T = 4): after attn_boundary.prepare (SGLang's attention mHC
                                     pre: x, the streams in the forward's residual stream, h_post / h_res in the layer's
                                     MHCState), one launch replaces self_attn + attn_boundary.finish + ffn_boundary.prepare:
-                                    the stream gets R', MHCState the FFN's h_post / h_res, the MLP x_ffn (PDL unless
-                                    DSA_STATIC_PDL=0; a CUDA graph captures it).
+                                    the stream gets R', MHCState the FFN's h_post / h_res, the MLP x_ffn (PDL only if
+                                    DSA_STATIC_PDL=1; a CUDA graph captures it).
                                     Other steps (prefill, more rows than the largest T): SGLang's layer; the static layer
                                     reads and writes SGLang's own state, so the two take turns on it
   MHCState.__init__                 lets each decoder layer find its own
@@ -40,7 +40,7 @@ from sglang.srt.models import deepseek_v2 as _dv2
 LAYERS = None if os.environ["DSA_STATIC_LAYERS"].strip() == "all" else \
     {int(x) for x in os.environ["DSA_STATIC_LAYERS"].split(",") if x.strip()}   # None: every DSA layer
 CHECK = os.environ.get("DSA_STATIC_CHECK", "1") != "0"
-PDL = os.environ.get("DSA_STATIC_PDL", "1") != "0"
+PDL = os.environ.get("DSA_STATIC_PDL", "0") == "1"
 FUSED_PLAN = {1: os.environ.get("DSA_STATIC_FUSED_PLAN1", "rr"),     # the layers' plans by T (a plan file is of one T's
               2: os.environ.get("DSA_STATIC_FUSED_PLAN2", "rr"),
               4: os.environ.get("DSA_STATIC_FUSED_PLAN4", "rr"),

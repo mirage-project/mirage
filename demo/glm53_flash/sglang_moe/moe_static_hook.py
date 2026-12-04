@@ -11,7 +11,7 @@ sglang_dsa/boot/sitecustomize.py (on PYTHONPATH in the SGLang runs) imports this
                                  of MOE_STATIC_ROWS below its T the decode build of n live rows (e.g. bs 3 on T = 4: the
                                  idle rows are not routed, so no expert of their own is streamed)
   DeepseekV2MoE.forward          a decode step of at most T rows: one launch on (x, the residual stream, h_post, h_res)
-                                 returns the new streams (a CUDA graph captures it; PDL unless MOE_STATIC_PDL=0); other
+                                 returns the new streams (a CUDA graph captures it; PDL only if MOE_STATIC_PDL=1); other
                                  steps (prefill, other batch sizes): SGLang's layer
   StageBoundary.finish           (the FFN's exit) does with the new streams what SGLang's exit does after its all-reduce and
                                  MHCState.apply_post: the coefficients cleared (the last layer: the streams contracted,
@@ -52,7 +52,7 @@ from sglang.srt.models import deepseek_v2 as _dv2
 LAYERS = None if os.environ["MOE_STATIC_LAYERS"].strip() == "all" else \
     {int(x) for x in os.environ["MOE_STATIC_LAYERS"].split(",") if x.strip()}   # None: every MoE layer
 CHECK = os.environ.get("MOE_STATIC_CHECK", "1") != "0"
-PDL = os.environ.get("MOE_STATIC_PDL", "1") != "0"
+PDL = os.environ.get("MOE_STATIC_PDL", "0") == "1"
 # the T whose layers end with the next layer's attention mHC pre (mhc_pre), the others at the FFN's mHC post (mhc): each T's
 # faster end end to end (nsys step periods, bs 8 / 16 / 32 / 64, prompt 256)
 END_PRE_TOKENS = (16, 32)
