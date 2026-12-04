@@ -35,8 +35,9 @@ NATIVE_PAD = 2944   # the native experts (gpt_oss_moe_experts): H and I padded t
 # layer stays MPK kernels. Vs FlashInfer's trtllm-gen MoE with its gate in one graph (harness chain_bench, B200, Dec 4):
 # T 8 -6..-8 us, 16 -2..0, 32 +10..+14, 64 +68 (the larger buckets still slower)
 NATIVE_MOE_BUCKETS = (8, 16, 32, 64)
-# GPTOSS_GATE_ZQ=1: the native experts' z_q (MXFP8 h2) written by gpt_oss_gate itself, no gpt_oss_mxfp8_quant node
-GATE_ZQ = os.environ.get("GPTOSS_GATE_ZQ", "0") == "1"
+# the native experts' z_q (MXFP8 h2) written by gpt_oss_gate itself, no gpt_oss_mxfp8_quant node (bit-identical z_q;
+# B200 131K: bs2 -0.105, bs8 -0.134 ms a step). GPTOSS_GATE_ZQ=0: the separate quant node (the *_native plans)
+GATE_ZQ = os.environ.get("GPTOSS_GATE_ZQ", "1") == "1"
 O_PARTS = 4   # o_proj's K parts a plan may choose (o32 holds them all; the gate adds them)
 QKV_K = 3072   # Blackwell: the QKV weight's K zero-padded to 24 tiles of 128, so a plan may split it (QKV_PARTS parts in
 QKV_PARTS = 4  # qkv32; the split attention adds them)
