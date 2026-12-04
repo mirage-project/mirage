@@ -2515,6 +2515,29 @@ int TaskRegister::register_argmax_reduce_sm100_task(
   return register_task_variant(TASK_ARGMAX_REDUCE_SM100, code.to_string());
 }
 
+int TaskRegister::register_serving_sampling_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  assert(params.size() == 2);
+  int phase = params[0], parts = params[1];
+  auto *input = static_cast<tb::TBInputOp *>(bgraph.operators[0]);
+  auto logits = input->output_tensors[0];
+  mirage::transpiler::CodeKeeper code;
+  code.e("mirage::serving::run_sampling_task<WORKER_NUM_THREADS, "
+         "static_cast<mirage::serving::SamplePhase>($)>(", phase);
+  assert(logits.data_type == type::DT_FLOAT32 || logits.data_type == type::DT_BFLOAT16);
+  code.e("    static_cast<$ *>(task_desc->input_ptrs[0]),",
+         logits.data_type == type::DT_FLOAT32 ? "float" : "bfloat16 const");
+  code.e("    static_cast<uint32_t *>(task_desc->input_ptrs[1]),");
+  code.e("    static_cast<char *>(task_desc->input_ptrs[2]),");
+  code.e("    static_cast<long long *>(task_desc->output_ptrs[0]),");
+  code.e("    $, $, $, $,", logits.dim[1], parts, bgraph.grid_dim.x,
+         bgraph.grid_dim.y);
+  code.e("    task_desc->task_metadata.request_id, "
+         "task_desc->task_metadata.merge_task_offset, "
+         "MPK_MAX_NUM_BATCHED_REQUESTS, runtime_config, $);", input->dtensor.stride[0]);
+  return register_task_variant(TASK_SERVING_SAMPLING, code.to_string());
+}
+
 int TaskRegister::register_sampling_sm100_task(threadblock::Graph const &bgraph,
                                                std::vector<int> const &params) {
   // params[0]: seed
