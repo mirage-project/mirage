@@ -870,6 +870,10 @@ PyMODINIT_FUNC PyInit___mirage_static_launcher(void) { return PyModule_Create(&S
 """
 
 
+# stream -> the StaticKernel last launched there by launch_stream (a PDL launch must not follow one of the same kernel)
+_LAST_STREAM_LAUNCH = {}
+
+
 class StaticKernel:
     """The built layer, driving len(schedule_paths) GPUs from this process: launch, wait, and the kernel's instrumentation buffers
     for a test harness (static_harness.Harness: L2 emptied, timeout, spans, task times)."""
@@ -900,8 +904,15 @@ class StaticKernel:
 
     def launch_stream(self, stream: int, pdl: bool = True):
         """One launch on the caller's CUDA stream (torch.cuda.current_stream().cuda_stream), capturable in a CUDA graph: a layer
-        built for one GPU with -DSTATIC_RESET_IN_KERNEL, inside another framework's step; pdl: a programmatic launch."""
-        self.module.launch_stream_func(int(stream), bool(pdl))
+        built for one GPU with -DSTATIC_RESET_IN_KERNEL, inside another framework's step; pdl: a programmatic launch.
+        A PDL launch's CTAs reset the kernel's buffers and counters before they wait for the previous kernel (core.cuh
+        kernel_begin), so one that directly follows a launch of this same kernel on the stream would reset what that
+        launch's other SMs still use (it can stall): that launch is made a plain one. Only launches through launch_stream
+        are tracked; other work in between still makes the next launch here a plain one (the safe side)."""
+        key = int(stream)
+        pdl = bool(pdl) and _LAST_STREAM_LAUNCH.get(key) is not self
+        self.module.launch_stream_func(key, pdl)
+        _LAST_STREAM_LAUNCH[key] = self
 
     def wait(self):
         """Wait for every GPU; RuntimeError if a kernel failed."""
