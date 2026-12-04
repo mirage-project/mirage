@@ -5688,6 +5688,71 @@ int TaskRegister::register_row_rmsnorm_sm100_task(
       this, TASK_ROW_RMSNORM_SM100, "row_rmsnorm", bgraph, params, 1, 2);
 }
 
+int TaskRegister::register_gpt_oss_rmsnorm_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {H, eps bits}. inputs: x, weight; output: y
+  // (tasks/gpt_oss_rmsnorm.cuh)
+  return register_static_task(this,
+                              TASK_GPT_OSS_RMSNORM_SM100,
+                              "gpt_oss_rmsnorm",
+                              bgraph,
+                              params,
+                              2,
+                              2);
+}
+
+int TaskRegister::register_gpt_oss_attention_split_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {Q, KVH, D, max seq, page, units an SM, P (splits), has qkv bias,
+  // R}; the optional inputs left out (tasks/gpt_oss_attention_split.cuh: a
+  // pool, one task per SM)
+  return register_static_task(this,
+                              TASK_GPT_OSS_ATTENTION_SPLIT_SM100,
+                              "gpt_oss_attention_split",
+                              bgraph,
+                              params,
+                              (int)bgraph.operators.size() - 1,
+                              9);
+}
+
+int TaskRegister::register_gpt_oss_attention_merge_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {Q, D, P (splits), has sink, heads a task, R}; the optional sinks
+  // left out (tasks/gpt_oss_attention_merge.cuh)
+  return register_static_task(this,
+                              TASK_GPT_OSS_ATTENTION_MERGE_SM100,
+                              "gpt_oss_attention_merge",
+                              bgraph,
+                              params,
+                              (int)bgraph.operators.size() - 1,
+                              6);
+}
+
+int TaskRegister::register_gpt_oss_gate_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {H, E, TOPK, eps bits[, h's row length (MXFP8 h), logits only]}
+  // (router splits: the grid's y); four outputs (tasks/gpt_oss_gate.cuh)
+  assert(params.size() == 4 || params.size() == 6);
+  std::vector<tb::TBInputOp *> input_ops, output_ops;
+  static_split_ops(
+      bgraph, (int)bgraph.operators.size() - 4, 4, input_ops, output_ops);
+  return register_task_variant(TASK_GPT_OSS_GATE_SM100,
+                               static_build_only_task("gpt_oss_gate", params));
+}
+
+int TaskRegister::register_gpt_oss_next_token_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {V, H, P, G, page, PER, R, MP, RP}. inputs: logits, embedding,
+  // prompt; outputs: x_next, tokens, kv_indptr, last_page_len, kv_indices,
+  // and with RP > 0 kv_indices_ring (tasks/gpt_oss_next_token.cuh)
+  assert(params.size() == 9);
+  std::vector<tb::TBInputOp *> input_ops, output_ops;
+  static_split_ops(bgraph, 3, params[8] > 0 ? 6 : 5, input_ops, output_ops);
+  return register_task_variant(
+      TASK_GPT_OSS_NEXT_TOKEN_SM100,
+      static_build_only_task("gpt_oss_next_token", params));
+}
+
 int TaskRegister::register_group_quant_sm100_task(
     threadblock::Graph const &bgraph, std::vector<int> const &params) {
   // params: {L}. inputs: x [T, L] bf16; output: z_q [T, L] e4m3 bytes (its
@@ -5747,6 +5812,64 @@ int TaskRegister::register_scaled_moe_experts_sm100_task(
   return register_task_variant(
       TASK_SCALED_MOE_EXPERTS_SM100,
       static_build_only_task("scaled_moe_experts", params));
+}
+
+int TaskRegister::register_gpt_oss_moe_experts_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {hidden=2880, padded intermediate=2944}.
+  assert(params.size() == 2 && params[0] == 2880 && params[1] == 2944);
+  std::vector<tb::TBInputOp *> input_ops, output_ops;
+  static_split_ops(bgraph, 10, 1, input_ops, output_ops);
+  return register_task_variant(
+      TASK_GPT_OSS_MOE_EXPERTS_SM100,
+      static_build_only_task("gpt_oss_moe_experts", params));
+}
+
+int TaskRegister::register_gpt_oss_mxfp8_quant_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {L=2880, PAD=2944, fp16 flag}; output includes packed scale data.
+  assert(params.size() == 3 && params[0] == 2880 && params[1] == 2944 &&
+         (params[2] == 0 || params[2] == 1));
+  std::vector<tb::TBInputOp *> input_ops, output_ops;
+  static_split_ops(bgraph, 1, 1, input_ops, output_ops);
+  assert(input_ops[0]->dtensor.num_dims == 2 &&
+         input_ops[0]->dtensor.dim[1] == params[0]);
+  assert(output_ops[0]->dtensor.num_dims == 2 &&
+         output_ops[0]->dtensor.dim[0] == input_ops[0]->dtensor.dim[0] &&
+         output_ops[0]->dtensor.dim[1] == params[1]);
+  return register_task_variant(
+      TASK_GPT_OSS_MXFP8_QUANT_SM100,
+      static_build_only_task("gpt_oss_mxfp8_quant", params));
+}
+
+int TaskRegister::register_gpt_oss_moe_norm_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {H, eps bits, TOPK, HP}. inputs: x, table, weight; outputs: y, sum
+  // (tasks/gpt_oss_moe_norm.cuh)
+  assert(params.size() == 4 && params[0] % 8 == 0 && params[2] >= 1 &&
+         params[2] <= 8 && params[3] >= params[0] && params[3] % 8 == 0);
+  std::vector<tb::TBInputOp *> input_ops, output_ops;
+  static_split_ops(bgraph, 3, 2, input_ops, output_ops);
+  assert(input_ops[1]->dtensor.num_dims == 1 &&
+         input_ops[1]->dtensor.dim[0] == 4);
+  return register_task_variant(
+      TASK_GPT_OSS_MOE_NORM_SM100,
+      static_build_only_task("gpt_oss_moe_norm", params));
+}
+
+int TaskRegister::register_gpt_oss_rope_append_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
+  // params: {Q, KVH, D, max seq, page, R}; inputs qkv, bias, cos, sin,
+  // qo_indptr, kv_indptr, kv_indices, last_page_len, k cache, v cache,
+  // seq_lens; output q (tasks/gpt_oss_rope_append.cuh)
+  assert(params.size() == 6 && params[2] == 64 && params[0] == 8 * params[1]);
+  return register_static_task(this,
+                              TASK_GPT_OSS_ROPE_APPEND_SM100,
+                              "gpt_oss_rope_append",
+                              bgraph,
+                              params,
+                              (int)bgraph.operators.size() - 1,
+                              6);
 }
 
 int TaskRegister::register_dsa_q_norm_quant_sm100_task(

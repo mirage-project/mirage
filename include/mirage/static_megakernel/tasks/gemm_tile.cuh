@@ -32,9 +32,21 @@ template <int MODE>
 __device__ __forceinline__ void tile_epilogue(
     void *out, int N, int row0, int split, int row, float const *v) {
   if (MODE == COMBINE_STORE) {
+#ifdef STATIC_GEMM_STORE_PARTS
+    // (a graph with GPT-OSS's GEMMs: static_schedule.header_code) K part
+    // `split` at [split][T][N]; rows past N not stored
+    if (row0 + row >= N) {
+      return;
+    }
+    for (int t = 0; t < T; t++) {
+      reinterpret_cast<float *>(out)[((size_t)split * T + t) * N + row0 + row] =
+          v[t];
+    }
+#else
     for (int t = 0; t < T; t++) {
       reinterpret_cast<float *>(out)[t * N + row0 + row] = v[t];
     }
+#endif
   } else if (MODE == COMBINE_STORE_BF16) {
     for (int t = 0; t < T; t++) {
       reinterpret_cast<__nv_bfloat16 *>(out)[t * N + row0 + row] =
@@ -216,10 +228,15 @@ __device__ __forceinline__ void run_gemm_tile(Maps const &maps,
                 WMAP = slot_at<MAP_SLOTS, 0>(), AMAP = slot_at<MAP_SLOTS, 1>();
   constexpr bool POLLED = param_at<PARAMS, 3>() == 1;
   constexpr int SKIP_LEN = param_or<PARAMS, 4, 0>();
-  static_assert(
-      K > 0 && K % (128 * SELF::y) == 0,
-      "params = {mode, K, N, polled}; each K part is whole 128-column tiles");
+  // K tiles of 128; a K that is not a multiple of 128 (whole 64-column
+  // blocks) ends with a half tile, whose other half TMA fills with zeros
+  constexpr int k_tiles = (K + 127) / 128;
+  static_assert(K > 0 && K % 64 == 0 && k_tiles % SELF::y == 0,
+                "params = {mode, K, N, polled}; K in 64-column blocks, each K "
+                "part whole 128-column tiles");
   if constexpr (SKIP_LEN > 0) {
+    static_assert(K % (128 * SELF::y) == 0,
+                  "skip_seq requires whole 128-column K parts");
     static_assert(mode == COMBINE_ADD && !POLLED && SELF::counter >= 0,
                   "skip_seq: an add GEMM, not polled");
     // every token's seq_lens <= SKIP_LEN: the readers read nothing this launch,
@@ -232,16 +249,16 @@ __device__ __forceinline__ void run_gemm_tile(Maps const &maps,
       return;
     }
   }
-  constexpr int pieces = K / 128 / SELF::y; // K tiles of 128 per task
+  constexpr int pieces = k_tiles / SELF::y; // K tiles of 128 per task
   constexpr int ROWS = N / SELF::x;
   static_assert(ROWS * SELF::x == N && (ROWS == 128 || ROWS == 64),
                 "128 or 64 weight rows per task");
   static_assert(mode == COMBINE_SLOTS || mode == COMBINE_ADD ||
                     mode == COMBINE_STORE || mode == COMBINE_STORE_BF16,
                 "mode: Combine");
-  static_assert((mode != COMBINE_STORE && mode != COMBINE_STORE_BF16) ||
-                    SELF::y == 1,
-                "plain stores: one K part");
+  static_assert(mode != COMBINE_STORE_BF16 || SELF::y == 1,
+                "bf16 stores: one K part (fp32 stores: K part y at [y][T][N], "
+                "the reader adds them)");
   static_assert(SELF::buf >= 0 && (mode == COMBINE_SLOTS || SELF::counter >= 0),
                 "the node's output buffer and counters");
   static_assert(WMAP + (POLLED ? 0 : 1) < MAX_MAPS && AMAP < MAX_MAPS,

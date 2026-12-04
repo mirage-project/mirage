@@ -96,6 +96,8 @@ class Pool:
     work_us: float               # its total work, summed over all SMs (measured: about 7500 us)
     inputs: List[str]            # tasks that must end before any SM can start on it (topk_route, sum_quant_send, situ_and_mul tasks)
     after: List[str] = None      # placed tasks that run after it (allreduce_send reads its output, and everything after allreduce_send)
+    before: List[str] = None     # chained pools (several in a GPU set): every placed task that must run before it (its inputs and
+                                 # everything they wait for, through earlier pools too); with after, every task's side is fixed
 
 
 @dataclass
@@ -109,6 +111,7 @@ class Result:
     times: Dict[str, Tuple[float, float]] = None    # used task id -> (start, end) in us (a hint for a later solve)
     post: set = None                                 # used task ids that run after the pool on their SM
     pools: Dict[str, dict] = None                    # pool id -> {"open", "joins" (per SM), "end"} in us
+    posts: Dict[str, set] = None                     # pool id -> the used task ids that run after that pool on their SM
 
 
 def ticks(us: float) -> int:

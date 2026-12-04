@@ -1067,6 +1067,42 @@ void Graph::register_task_for_op(KNOperator const *op,
     int variant_id = task_register->register_row_rmsnorm_sm100_task(
         customized->bgraph, params);
     task_config[op] = std::make_tuple(1, 1, TASK_ROW_RMSNORM_SM100, variant_id);
+  } else if (name == "gpt_oss_rmsnorm") {
+    int variant_id = task_register->register_gpt_oss_rmsnorm_sm100_task(
+        customized->bgraph, params);
+    task_config[op] =
+        std::make_tuple(2, 1, TASK_GPT_OSS_RMSNORM_SM100, variant_id);
+  } else if (name == "gpt_oss_attention_split") {
+    int variant_id = task_register->register_gpt_oss_attention_split_sm100_task(
+        customized->bgraph, params);
+    task_config[op] =
+        std::make_tuple((int)customized->bgraph.operators.size() - 1,
+                        1,
+                        TASK_GPT_OSS_ATTENTION_SPLIT_SM100,
+                        variant_id);
+  } else if (name == "gpt_oss_attention_merge") {
+    int variant_id = task_register->register_gpt_oss_attention_merge_sm100_task(
+        customized->bgraph, params);
+    task_config[op] =
+        std::make_tuple((int)customized->bgraph.operators.size() - 1,
+                        1,
+                        TASK_GPT_OSS_ATTENTION_MERGE_SM100,
+                        variant_id);
+  } else if (name == "gpt_oss_gate") {
+    int variant_id = task_register->register_gpt_oss_gate_sm100_task(
+        customized->bgraph, params);
+    task_config[op] =
+        std::make_tuple((int)customized->bgraph.operators.size() - 4,
+                        4,
+                        TASK_GPT_OSS_GATE_SM100,
+                        variant_id);
+  } else if (name == "gpt_oss_next_token") {
+    int variant_id = task_register->register_gpt_oss_next_token_sm100_task(
+        customized->bgraph, params);
+    // outputs x_next, tokens, kv_indptr, last_page_len, kv_indices, and with
+    // ring pages (params[8] > 0) kv_indices_ring
+    task_config[op] = std::make_tuple(
+        3, params[8] > 0 ? 6 : 5, TASK_GPT_OSS_NEXT_TOKEN_SM100, variant_id);
   } else if (name == "group_quant") {
     int variant_id = task_register->register_group_quant_sm100_task(
         customized->bgraph, params);
@@ -1081,6 +1117,31 @@ void Graph::register_task_for_op(KNOperator const *op,
         customized->bgraph, params);
     task_config[op] =
         std::make_tuple(1, 1, TASK_SILU_AND_MUL_SM100, variant_id);
+  } else if (name == "gpt_oss_moe_experts") {
+    int variant_id = task_register->register_gpt_oss_moe_experts_sm100_task(
+        customized->bgraph, params);
+    task_config[op] =
+        std::make_tuple(10, 1, TASK_GPT_OSS_MOE_EXPERTS_SM100, variant_id);
+  } else if (name == "gpt_oss_mxfp8_quant") {
+    int variant_id = task_register->register_gpt_oss_mxfp8_quant_sm100_task(
+        customized->bgraph, params);
+    task_config[op] =
+        std::make_tuple(1, 1, TASK_GPT_OSS_MXFP8_QUANT_SM100, variant_id);
+  } else if (name == "gpt_oss_moe_norm") {
+    int variant_id = task_register->register_gpt_oss_moe_norm_sm100_task(
+        customized->bgraph, params);
+    // inputs x, table, weight; outputs y, sum
+    task_config[op] =
+        std::make_tuple(3, 2, TASK_GPT_OSS_MOE_NORM_SM100, variant_id);
+  } else if (name == "gpt_oss_rope_append") {
+    int variant_id = task_register->register_gpt_oss_rope_append_sm100_task(
+        customized->bgraph, params);
+    // inputs qkv .. v cache, seq_lens; output q (the node's last tensor)
+    task_config[op] =
+        std::make_tuple((int)customized->bgraph.operators.size() - 1,
+                        1,
+                        TASK_GPT_OSS_ROPE_APPEND_SM100,
+                        variant_id);
   } else if (name == "dsa_q_norm_quant") {
     int variant_id = task_register->register_dsa_q_norm_quant_sm100_task(
         customized->bgraph, params);
