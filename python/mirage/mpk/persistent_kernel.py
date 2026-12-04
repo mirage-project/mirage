@@ -8,6 +8,7 @@ import sysconfig
 import json
 
 from ..core import *
+from ..core import serving_scratch_words, serving_sampling_buffer_bytes
 from ..kernel import get_key_paths, KNGraph, TBGraph
 from .speculative import (
     SpecDecodeConfig,
@@ -1404,6 +1405,10 @@ class PersistentKernel:
                 f"q_len_override={q_len_override} exceeds "
                 f"max_tokens_per_request={self.max_tokens_per_request}")
             params.append(self.max_tokens_per_request)
+        elif self.target_cc < 90:
+            params = [num_q_heads, num_kv_heads, qk_norm, rotary_embed,
+                      self.max_seq_length, block_size, q_len_override,
+                      tail_offset, group_id, stride_field]
 
         tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
         assert grid_dim[0] == self.max_num_batched_requests
@@ -2660,6 +2665,62 @@ class PersistentKernel:
                 tb_graph, "argmax_reduce", [self.argmax_partial_output_size]
             )
 
+    def serving_sampling_layer(self, logits: DTensor, output: DTensor):
+        """Sample requests; bias/penalties modify aligned FP32 logits in place.
+
+        The producer must refresh logits each step, with no other consumer
+        requiring their original values.
+        """
+        if self.mode != "online_pinned":
+            raise ValueError("serving_sampling_layer requires online_pinned mode")
+        if logits.num_dims != 2 or logits.stride[1] != 1:
+            raise ValueError("serving sampling requires contiguous vocabulary rows")
+        if logits.dtype not in (float32, bfloat16):
+            raise ValueError("serving sampling requires float32 or bfloat16 logits")
+        vocab_size = logits.dim(1)
+        scratch = self.new_tensor(
+            (self.max_num_batched_requests, serving_scratch_words(vocab_size)),
+            dtype=float32,
+            name="serving_sampling_scratch",
+        )
+        parallel = self.new_tensor(
+            (self.max_num_batched_requests,
+             serving_sampling_buffer_bytes(vocab_size) // 4),
+            dtype=float32,
+            name="serving_sampling_parallel_scratch",
+        )
+        # Scheduler dependencies join each phase; SAMPLE needs one CTA per request.
+        previous = None
+        prepare, score, sample = range(3)
+        for phase in (prepare, score, sample):
+            final = phase == sample
+            result = output if final else self.new_tensor(
+                (self.max_num_batched_requests, 1),
+                dtype=int32,
+                name=f"serving_sampling_phase_{phase}",
+            )
+            if phase == prepare:
+                grid = (self.max_num_batched_requests, 1, 1)
+            elif phase == score:
+                # Each task strides over live (request, vocabulary shard) pairs.
+                grid = (2 * self.num_workers, 1, 1)
+            else:
+                grid = (min(self.max_num_batched_requests, self.num_workers), 1, 1)
+            graph = TBGraph(CyTBGraph(grid, (128, 1, 1), 1, 64))
+            inputs = [logits, scratch, parallel]
+            for tensor in inputs:
+                graph.new_input(tensor, (-1, -1, -1), -1, True)
+            if previous is not None:
+                inputs.append(previous)
+                graph.new_input(previous, (-1, -1, -1), -1, True)
+            graph.new_input(result, (-1, -1, -1), -1, True)
+            self.kn_graph.customized(inputs + [result], graph)
+            self.kn_graph.register_task(
+                graph, "serving_sampling",
+                [phase, self.num_workers]
+            )
+            previous = result
+
     def sampling_sm100_layer(
         self,
         logits: DTensor,      # [batch_size, vocab_size]
@@ -3410,6 +3471,9 @@ class PersistentKernel:
             "pinned_step",
             "pinned_inbox_tokens",
             "pinned_rid_at_row",
+            "pinned_generation_config",
+            "generation_config",
+            "pinned_finish_reason",
         ]
         meta_tensors_ptr = []
         for key in expected_order:
@@ -3540,6 +3604,9 @@ class PersistentKernel:
             meta_tensors.append(self.meta_tensors["pinned_step"])
             meta_tensors.append(self.meta_tensors["pinned_inbox_tokens"])
             meta_tensors.append(self.meta_tensors["pinned_rid_at_row"])
+            meta_tensors.append(self.meta_tensors["pinned_generation_config"])
+            meta_tensors.append(self.meta_tensors["generation_config"])
+            meta_tensors.append(self.meta_tensors["pinned_finish_reason"])
         if "kv_event_log" in self.meta_tensors:
             meta_tensors.append(self.meta_tensors["kv_event_log"])
         meta_tensors_ptr = [tensor.data_ptr() for tensor in meta_tensors]
