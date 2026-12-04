@@ -5688,19 +5688,24 @@ int TaskRegister::register_row_rmsnorm_sm100_task(
       this, TASK_ROW_RMSNORM_SM100, "row_rmsnorm", bgraph, params, 1, 2);
 }
 
-int TaskRegister::register_gpt_oss_rmsnorm_sm100_task(threadblock::Graph const &bgraph,
-                                             std::vector<int> const &params) {
+int TaskRegister::register_gpt_oss_rmsnorm_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
   // params: {H, eps bits}. inputs: x, weight; output: y
   // (tasks/gpt_oss_rmsnorm.cuh)
-  return register_static_task(
-      this, TASK_GPT_OSS_RMSNORM_SM100, "gpt_oss_rmsnorm", bgraph, params, 2, 2);
+  return register_static_task(this,
+                              TASK_GPT_OSS_RMSNORM_SM100,
+                              "gpt_oss_rmsnorm",
+                              bgraph,
+                              params,
+                              2,
+                              2);
 }
 
 int TaskRegister::register_gpt_oss_attention_split_sm100_task(
     threadblock::Graph const &bgraph, std::vector<int> const &params) {
   // params: {Q, KVH, D, max seq, page, units an SM, P (splits), has qkv bias,
-  // R}; the optional inputs left out (tasks/gpt_oss_attention_split.cuh: a pool,
-  // one task per SM)
+  // R}; the optional inputs left out (tasks/gpt_oss_attention_split.cuh: a
+  // pool, one task per SM)
   return register_static_task(this,
                               TASK_GPT_OSS_ATTENTION_SPLIT_SM100,
                               "gpt_oss_attention_split",
@@ -5723,8 +5728,8 @@ int TaskRegister::register_gpt_oss_attention_merge_sm100_task(
                               6);
 }
 
-int TaskRegister::register_gpt_oss_gate_sm100_task(threadblock::Graph const &bgraph,
-                                          std::vector<int> const &params) {
+int TaskRegister::register_gpt_oss_gate_sm100_task(
+    threadblock::Graph const &bgraph, std::vector<int> const &params) {
   // params: {H, E, TOPK, eps bits[, h's row length (MXFP8 h), logits only]}
   // (router splits: the grid's y); four outputs (tasks/gpt_oss_gate.cuh)
   assert(params.size() == 4 || params.size() == 6);
@@ -5744,7 +5749,8 @@ int TaskRegister::register_gpt_oss_next_token_sm100_task(
   std::vector<tb::TBInputOp *> input_ops, output_ops;
   static_split_ops(bgraph, 3, params[8] > 0 ? 6 : 5, input_ops, output_ops);
   return register_task_variant(
-      TASK_GPT_OSS_NEXT_TOKEN_SM100, static_build_only_task("gpt_oss_next_token", params));
+      TASK_GPT_OSS_NEXT_TOKEN_SM100,
+      static_build_only_task("gpt_oss_next_token", params));
 }
 
 int TaskRegister::register_group_quant_sm100_task(

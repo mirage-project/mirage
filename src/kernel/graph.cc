@@ -1068,9 +1068,10 @@ void Graph::register_task_for_op(KNOperator const *op,
         customized->bgraph, params);
     task_config[op] = std::make_tuple(1, 1, TASK_ROW_RMSNORM_SM100, variant_id);
   } else if (name == "gpt_oss_rmsnorm") {
-    int variant_id =
-        task_register->register_gpt_oss_rmsnorm_sm100_task(customized->bgraph, params);
-    task_config[op] = std::make_tuple(2, 1, TASK_GPT_OSS_RMSNORM_SM100, variant_id);
+    int variant_id = task_register->register_gpt_oss_rmsnorm_sm100_task(
+        customized->bgraph, params);
+    task_config[op] =
+        std::make_tuple(2, 1, TASK_GPT_OSS_RMSNORM_SM100, variant_id);
   } else if (name == "gpt_oss_attention_split") {
     int variant_id = task_register->register_gpt_oss_attention_split_sm100_task(
         customized->bgraph, params);
@@ -1088,8 +1089,8 @@ void Graph::register_task_for_op(KNOperator const *op,
                         TASK_GPT_OSS_ATTENTION_MERGE_SM100,
                         variant_id);
   } else if (name == "gpt_oss_gate") {
-    int variant_id =
-        task_register->register_gpt_oss_gate_sm100_task(customized->bgraph, params);
+    int variant_id = task_register->register_gpt_oss_gate_sm100_task(
+        customized->bgraph, params);
     task_config[op] =
         std::make_tuple((int)customized->bgraph.operators.size() - 4,
                         4,

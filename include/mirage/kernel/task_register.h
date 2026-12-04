@@ -237,15 +237,15 @@ public:
   int register_residual_add_sm100_task(threadblock::Graph const &bgraph,
                                        std::vector<int> const &params);
   int register_gpt_oss_rmsnorm_sm100_task(threadblock::Graph const &bgraph,
-                                 std::vector<int> const &params);
-  int register_gpt_oss_attention_split_sm100_task(threadblock::Graph const &bgraph,
-                                         std::vector<int> const &params);
-  int register_gpt_oss_attention_merge_sm100_task(threadblock::Graph const &bgraph,
-                                                  std::vector<int> const &params);
+                                          std::vector<int> const &params);
+  int register_gpt_oss_attention_split_sm100_task(
+      threadblock::Graph const &bgraph, std::vector<int> const &params);
+  int register_gpt_oss_attention_merge_sm100_task(
+      threadblock::Graph const &bgraph, std::vector<int> const &params);
   int register_gpt_oss_gate_sm100_task(threadblock::Graph const &bgraph,
-                              std::vector<int> const &params);
+                                       std::vector<int> const &params);
   int register_gpt_oss_next_token_sm100_task(threadblock::Graph const &bgraph,
-                                    std::vector<int> const &params);
+                                             std::vector<int> const &params);
   int register_group_quant_sm100_task(threadblock::Graph const &bgraph,
                                       std::vector<int> const &params);
   int register_scaled_gemm_tile_sm100_task(threadblock::Graph const &bgraph,
