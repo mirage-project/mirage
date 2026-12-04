@@ -18,6 +18,7 @@
 //       wblk8 <pieces> <box pieces> | sf <chunks> <box chunks> |
 //       act8 <K bytes> <rows> |
 //       act8kt <K bytes> <rows> <K tiles>
+//       kvrow <rows> <row bytes> <box rows>
 // The node output buffers are allocated first, then the scratch buffers, then
 // the counters and the time stamps. Keep this order: the buffers' addresses
 // decide where they fall in L2, and a different order makes the layer slower.
@@ -98,6 +99,48 @@ static void map_bf16(
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
+                                CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// a paged KV cache [rows][row_bytes] bf16 (row: one position, all heads), a
+// box of box_rows rows x one head's 64 columns, 128-B swizzle
+static void map_kvrow(CUtensorMap *m, void *base, uint64_t rows, uint64_t row_bytes, uint32_t box_rows) {
+  cuuint64_t gd[2] = {row_bytes / 2, rows};
+  cuuint64_t gs[1] = {row_bytes};
+  cuuint32_t bd[2] = {64, box_rows}, es[2] = {1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+                                2,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B,
+                                CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+static void map_u8(CUtensorMap *m,
+                   void *base,
+                   uint64_t rows,
+                   uint64_t row_bytes,
+                   uint32_t box_rows,
+                   uint32_t box_bytes) {
+  cuuint64_t gd[5] = {row_bytes, rows, 1, 1, 1};
+  cuuint64_t gs[4] = {
+      row_bytes, row_bytes * rows, row_bytes * rows, row_bytes * rows};
+  cuuint32_t bd[5] = {box_bytes, box_rows, 1, 1, 1}, es[5] = {1, 1, 1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                5,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_NONE,
                                 CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
@@ -444,6 +487,10 @@ static void build_map(Maps &maps,
     map_act8(&maps.m[i], p, u(2), u(3));
   } else if (kind == "act8kt" && m.size() == 5) {
     map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4));
+  } else if (kind == "kvrow" && m.size() == 5) {
+    map_kvrow(&maps.m[i], p, u(2), u(3), (uint32_t)u(4));
+  } else if (kind == "u8" && m.size() == 6) {
+    map_u8(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), (uint32_t)u(5));
   } else {
     fprintf(stderr,
             "static_host: map.%d: bad declaration (%s, %zu fields)\n",
@@ -882,7 +929,7 @@ static void static_host_prelude(int r,
 // nullptr: no such buffer): "counters" [NCNT] uint32 (the nodes' lines,
 // NODE_COUNTER_LINES of 32), "stamps" [NSM][NSTAMP] globaltimer ns (config.cuh
 // STAMP_*), "start_barrier" [1] globaltimer ns (the last SM past the start
-// barrier)
+// barrier), "exchange" the exchange region's two sets
 static void static_host_buffer(int r,
                                std::string const &name,
                                void const *&p,
@@ -900,6 +947,9 @@ static void static_host_buffer(int r,
   } else if (name == "start_barrier") {
     p = g.start_barrier;
     bytes = 8;
+  } else if (name == "exchange") { // both sets (core.cuh EXCHANGE_SET)
+    p = g.rv;
+    bytes = 2 * EXCHANGE_SET;
   }
 }
 

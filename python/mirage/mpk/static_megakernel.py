@@ -14,6 +14,7 @@ the node's params; the kernel-wide ones (tokens per step, GPUs) are the StaticMe
 generated layer defines (config.cuh).
 """
 import math
+import os
 import struct
 
 import torch
@@ -55,6 +56,34 @@ def zq32_bytes(tokens: int, width: int) -> int:
     """tasks/group_quant.cuh zq32_bytes: z_q [tokens][width] e4m3, then its fp32 scales [width / 128][tokens]."""
     return tokens * width + (width // 128) * tokens * 4
 
+GPT_OSS_ATTENTION_UNITS_PER_SM = 1   # gpt_oss_attention_split: about this many units (request, split) an SM
+
+
+def gpt_oss_attention_units_per_sm() -> int:
+    """GPT_OSS_ATTENTION_UNITS_PER_SM, or GPTOSS_ATTN_UNITS (an experiment: more, smaller units balance the SMs' unequal
+    bandwidth; the parts buffer is sized by the same value)."""
+    return int(os.environ.get("GPTOSS_ATTN_UNITS", GPT_OSS_ATTENTION_UNITS_PER_SM))
+
+
+def gpt_oss_attention_max_splits(num_sms: int, requests: int) -> int:
+    """The most splits gpt_oss_attention_split gives all requests together (P; tasks/gpt_oss_attention_split.cuh
+    gpt_oss_decode_split: at least one a request)."""
+    return gpt_oss_attention_units_per_sm() * num_sms + requests
+
+
+def gpt_oss_attention_parts_size(requests: int, num_q_heads: int, head_dim: int, num_sms: int) -> int:
+    """fp32 elements of a split attention's parts buffer: the splits' outputs [P, Q x D], then their log2-sum-exps
+    [P, Q], then the requests' first splits [R + 1] (int)."""
+    return gpt_oss_attention_max_splits(num_sms, requests) * num_q_heads * (head_dim + 1) + requests + 1
+
+
+def sm100_flags() -> list[str]:
+    """nvcc flags and include paths for Blackwell static tasks."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    return ["-std=c++20", "--expt-relaxed-constexpr", "-DMPK_TARGET_CC=100", "-DMIRAGE_GRACE_BLACKWELL", "-DMPK_ENABLE_TMA",
+            "-DMIRAGE_BACKEND_USE_CUDA", "-lineinfo", f"-I{root}/include/mirage/persistent_kernel",
+            f"-I{root}/deps/cutlass/include", f"-I{root}/deps/cutlass/tools/util/include"]
+
 
 def float_bits(v: float) -> int:
     """An fp32 value as the int of its bits (a param; the kernel template reads it with __int_as_float)."""
@@ -63,15 +92,19 @@ def float_bits(v: float) -> int:
 
 class StaticMegakernel(PersistentKernel):
 
-    def __init__(self, num_gpus: int = 1, num_sms: int = None):
+    def __init__(self, num_gpus: int = 1, num_sms: int = None, target_cc: int = None):
         """num_gpus: the GPUs the layer is divided over (a rows-split node's GPUs, an exchange buffer's slots; config.cuh GPUS).
         num_sms: the SMs of one GPU, one task list each (config.cuh NSM); None: the current device's.
+        target_cc: the architecture to build for (100); None: the current device's (another one: compile_static
+        build_only, a build on a machine without that GPU).
         PersistentKernel.__init__ takes MPK's serving configuration (mode, workers, schedulers, batch limits, paging, meta
         tensors); the static path reads none of it (no runtime scheduler: every SM runs its own task list), so it gets MPK's
         defaults, with test_mode allocating the meta tensors it checks."""
         super().__init__(**PersistentKernel.get_default_init_parameters(), test_mode=True)
         self.num_gpus = num_gpus
         self.num_sms = num_sms
+        if target_cc is not None:
+            self.target_cc = target_cc
         self.tokens = None        # tokens per step: the first dimension of the layers' token-major tensors (_tokens; config.cuh T)
         self._static_nodes = {}   # graph index -> what compiler.py needs about a node (_add_node)
         self._bufs = []           # G::buf slot -> {"kind": out | exchange | scratch | tensor, ...} (_add_node, _scratch, _tensor_slot)
@@ -96,14 +129,14 @@ class StaticMegakernel(PersistentKernel):
         """tensors: argument name = (tensor, dtype). Raises unless each tensor has the dtype the task type's kernel reads or writes
         it as."""
         for name, (t, want) in tensors.items():
-            if t.dtype != want:
+            if t.dtype not in (want if isinstance(want, tuple) else (want,)):
                 raise ValueError(f"{layer}: {name} is {t.dtype}, its kernel uses {want}")
 
     def _add_node(self, name: str, grid_dim: tuple, block_dim: tuple, tensors: list, input_maps: list, params: list,
                   changeable_grid_dims: dict = None, rows_split_over_gpus: bool = False, one_task_per_sm: bool = False,
                   concurrent_along_axis: int = None, cluster_pair_params: list = None, out_buffer=None, exchange: bool = False,
                   counters: int = 0, buf_slots: tuple = (), map_slots: tuple = (), dry: bool = False,
-                  cost_inputs: tuple = ()):
+                  cost_inputs: tuple = (), out_tensor=None):
         """Add one node, as MPK's layers do (customized + register_task), and keep for compiler.py what the graph does not hold:
           input_maps              input_maps[i] = which dimension of tensors[i] each grid axis cuts (MPK's input_map,
                                   TBGraph.new_input: (1, -1, -1) = grid x cuts dim 1); a task's slices follow from the input
@@ -128,6 +161,7 @@ class StaticMegakernel(PersistentKernel):
                                   when the layer is built (host_slot_args); its consumers read it through the slot. Re-armed by
                                   its reader: the one task that reads each value writes 0xFF back after use (REARM), so a
                                   STATIC_RESET_IN_KERNEL host fills it only once
+          out_tensor              the output the buffer stands for (its name to the host; default the first output)
           exchange                the output buffer is in the cross-GPU exchange region (every GPU's copy at the same offset,
                                   two sets; written with multicast stores): the data a task sends to every GPU
           counters                the node's counters (u32; the first is StaticNode::counter; one 128-B line per 32, since
@@ -152,7 +186,8 @@ class StaticMegakernel(PersistentKernel):
                 b["node"] = idx
         buf = -1
         if out_buffer is not None:
-            buf = self._new_buf({"kind": "exchange" if exchange else "out", "node": idx, "fill": out_buffer})
+            buf = self._new_buf({"kind": "exchange" if exchange else "out", "node": idx, "fill": out_buffer,
+                                 "tensor": out_tensor})
         counter = -1
         if counters:
             lines = (counters + 31) // 32
@@ -242,7 +277,8 @@ class StaticMegakernel(PersistentKernel):
         return end, hello, offsets, sizes
 
     def l2_prefetch_weights(self, budget_mb: float = 64.0,
-                            stop_at: tuple = ("kda_decode", "sparse_mla", "scaled_moe_experts")) -> int:
+                            stop_at: tuple = ("kda_decode", "sparse_mla", "scaled_moe_experts",
+                                              "gpt_oss_attention_split", "gpt_oss_moe_experts")) -> int:
         """STATIC_L2_PREFETCH (core.cuh kernel_begin): the layer's first GEMMs' weights (gemm_tile's weight, scaled_gemm_tile's
         weight and its scales; graph inputs) in graph order, those before the first node of a kind in stop_at (the
         attention or expert core: the GEMMs after it run long after the start, and their weights in flight at the start
@@ -288,7 +324,8 @@ class StaticMegakernel(PersistentKernel):
         for slot, b in enumerate(self._bufs):
             n = nodes.get(b.get("node"))
             nbytes, reset, by_reader = b["fill"](n)
-            name = {"out": lambda: names[n.outputs[0].guid], "exchange": lambda: names[n.outputs[0].guid],
+            out0 = b.get("tensor") or (n.outputs[0] if n is not None else None)
+            name = {"out": lambda: names[out0.guid], "exchange": lambda: names[out0.guid],
                      "scratch": lambda: b["name"], "tensor": lambda: names[b["guid"]]}[b["kind"]]()
             args[f"buf.{slot}"] = f"{b['kind']} {name} {nbytes} {reset} {int(by_reader)}"
         set_bytes = self.exchange_layout()[0]
@@ -306,8 +343,8 @@ class StaticMegakernel(PersistentKernel):
 
     def gemm_tile_layer(
         self,
-        input: DTensor,     # [T, K] bf16
-        weight: DTensor,    # [N, K] bf16
+        input: DTensor,     # [T, K] bf16 (K may be the weight's less a zero padding: TMA fills its missing columns with zeros)
+        weight: DTensor,    # [N, K] bf16 (its columns past the input's K: zeros)
         output: DTensor,    # [T, N] fp32 ("add": int64 fixed point; "store_bf16": bf16; its buffer holds what `combine` says)
         combine: str = "slots",   # how the K parts are combined (gemm_tile.cuh Combine): "slots" (one 0xFF-prefilled slot per
                                   # K part, the reader adds them), "add" (fixed-point atomic add, a counter per 128-row block),
@@ -320,6 +357,12 @@ class StaticMegakernel(PersistentKernel):
                                       # the same values (kda_decode's f_a / g_a): the kernel or the host then refills the buffer
         skip_seq: tuple = None,   # (seq_lens [T] int32, L): in a launch where every token has seq_lens <= L, each task only
                                   # counts itself (its readers read nothing then, e.g. the indexer q of dsa_index_score skip_k)
+        store_parts: int = 1,   # "store": the compiler may split K into up to this many parts, part y stored at [y][T][N]
+                                # (output [store_parts x T, N]: room for them all); the reader adds them (gpt_oss_gate's o,
+                                # gpt_oss_attention_split's qkv)
+        store_rows64: bool = False,   # "store": the plan may also split the rows in tasks of 64 (GPT-OSS's GEMMs)
+        min_parts: int = 1,     # "store" with store_parts: at least this many K parts (the default grid's), e.g. where the
+                                # readers wait on the whole GEMM and one part a 128-row block streams from too few SMs
         block_dim: tuple = (256, 1, 1),
     ):
         """Task (x, y) = weight rows [R x, R x + R) times K part y. Default grid: R = 128 rows, K in 1 part (polled: the fewest K
@@ -330,9 +373,18 @@ class StaticMegakernel(PersistentKernel):
         activation's; polled: the weight's 128-row box only), the output through the node's buffer slot. params = [mode, K, N,
         polled (0 / 1)[, L of skip_seq]]; map_slots = [weight map slot, activation map slot (-1: polled)]; buf_slots = [seq_lens of
         skip_seq] or none."""
-        assert input.num_dims == 2 and weight.num_dims == 2 and weight.dim(1) == input.dim(1)
-        assert output.num_dims == 2 and output.dim(1) == weight.dim(0) and weight.dim(0) % 128 == 0 and weight.dim(1) % 128 == 0
-        mode, N, K, T, GPUS = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
+        assert input.num_dims == 2 and weight.num_dims == 2 and weight.dim(1) >= input.dim(1)
+        padded = weight.dim(1) > input.dim(1)   # the weight's K zero-padded (e.g. to whole K parts)
+        assert not padded or (not input_polled and input.dim(1) % 8 == 0), "a padded K: not polled, 16-B input rows"
+        assert output.num_dims == 2 and output.dim(1) == weight.dim(0) and weight.dim(0) % 64 == 0 and weight.dim(1) % 64 == 0
+        mode, N, K, T, GPUS = COMBINE[combine], output.dim(1), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
+        if combine == "store" and (store_parts > 1 or store_rows64 or padded or N % 128):
+            # the layer's "store" GEMMs: K parts at [part][T][N] and the rows past N skipped (STATIC_GEMM_STORE_PARTS);
+            # without it a "store" GEMM's code is the plain one
+            self.gemm_store_parts = True
+        assert store_parts == 1 or (combine == "store" and output.dim(0) == store_parts * T and K % (128 * store_parts) == 0), \
+            "store_parts: a \"store\" GEMM whose output has room for every K part ([store_parts x T, N]), whole 128-column parts"
+        assert min_parts == 1 or (store_parts >= min_parts and (K // 128) % min_parts == 0), "min_parts: whole K parts"
         self._dtypes("gemm_tile_layer", input=(input, bfloat16), weight=(weight, bfloat16),
                      output=(output, {"add": int64, "store_bf16": bfloat16}.get(combine, float32)))
         if input_polled:
@@ -352,9 +404,9 @@ class StaticMegakernel(PersistentKernel):
             out_buffer = lambda n: (T * N * 8, 0, False)
         elif combine == "store_bf16":   # [T][N] bf16, every value written each launch
             out_buffer = lambda n: (T * N * 2, -1, False)
-        else:                      # [T][N] fp32, every value written each launch
-            out_buffer = lambda n: (T * N * 4, -1, False)
-        tiles = K // 128
+        else:                      # [K parts][T][N] fp32, every value written each launch
+            out_buffer = lambda n: (n.grid[1] * T * N * 4, -1, False)
+        tiles = (K + 127) // 128
         if input_polled:
             parts = next(y for y in range(1, tiles + 1) if tiles % y == 0 and tiles // y <= ring_stages(T, getattr(self, "ring_stages", None)))
             params, map_slots = [mode, K, N, 1], [self._gemm_map(weight, (128,)), -1]
@@ -363,12 +415,20 @@ class StaticMegakernel(PersistentKernel):
             parts = 1
             # (the activation's box: the MMA's N rows = config.cuh TW; T < 8: 8, the rows past the tensor read as 0)
             params, map_slots = [mode, K, N, 0], [self._gemm_map(weight, (128, 64)), self._gemm_map(input, (max(T, 8),))]
-            changeable = {"store": {}, "store_bf16": {0: (64, 1, 2)}}.get(combine, {0: (64, 1, 2), 1: (128, 2, None)})
+            changeable = {"store": ({0: (64, 1, 2)} if store_rows64 else {}),
+                          "store_bf16": {0: (64, 1, 2)}}.get(combine, {0: (64, 1, 2), 1: (128, 2, None)})
+            if store_parts > 1:   # at most store_parts parts: at least K / (128 store_parts) tiles each
+                changeable[1] = (128, max(2, K // (128 * store_parts)), K // (128 * min_parts) if min_parts > 1 else None)
+                parts = min_parts
+            if K % 128:
+                changeable.pop(1, None)
+        assert combine != "add" or N % 128 == 0
         if skip_seq is not None:
             self._dtypes("gemm_tile_layer", seq_lens=(skip_seq[0], int32))
             params = params + [skip_seq[1]]
-        self._add_node("gemm_tile", (N // 128, parts, 1), block_dim, [input, weight, output],
-                       [(-1, 1, -1), (0, 1, -1), (1, -1, -1)], params,
+        self._add_node("gemm_tile", (N // 128 if N % 128 == 0 else N // 64, parts, 1), block_dim, [input, weight, output],
+                       # a padded K: a K part reads the whole input (its slice is not a whole number of K tiles)
+                       [(-1, -1 if padded else 1, -1), (0, 1, -1), (1, -1, -1)], params,
                        # K: at least 2 tiles of 128 per task (the two MMA issuers take the stages in turn, runtime.cuh issue_job;
                        # with one stage issuer 1 has no MMA and its stale accumulator would be added)
                        changeable_grid_dims=changeable, rows_split_over_gpus=rows_split_over_gpus, out_buffer=out_buffer,
@@ -787,9 +847,6 @@ class StaticMegakernel(PersistentKernel):
                        out_buffer=lambda n: (T * K * L * 4, -1, False),
                        counters=32 * 2 + NSLOT + pairc, buf_slots=bufs, map_slots=maps)
 
-    # ---- after moe_experts (tasks/allreduce_send.cuh, sum_rmsnorm.cuh, sum_gpus.cuh, sum_send.cuh, residual_add.cuh). The
-    # graph tensors between them (the sent partial sums, sum_rmsnorm's Rn, sum_gpus's Ssum, latent_up's K parts, sum_send's o)
-    # stand for the buffers the bodies use; their input maps give the dependencies.
     def allreduce_send_layer(
         self,
         input: DTensor,         # fp32 [T x G, W], a node's output buffer: G rows per token (added in order), e.g. this GPU's routed
@@ -1500,16 +1557,373 @@ class StaticMegakernel(PersistentKernel):
                        cost_inputs=[0],   # adds the projection's K parts
                        buf_slots=[self._tensor_slot(t) for t in slots])
 
+    # ---- GPT-OSS task bodies run by the static megakernel ----
+    def _gpt_oss_node(self, name: str, grid: tuple, tensors: list, params: list, block_dim: tuple):
+        """An gpt_oss_* node whose task body reads and writes every tensor by pointer: tensors = its inputs, then its outputs (one;
+        gpt_oss_gate four: graph.cc), None for an optional input left out (buffer slot -1), each in its buffer slots in that order;
+        one counter its consumers wait on.
+        The tasks' slices of the tensors are the body's to compute (the input maps cut nothing)."""
+        present = [t for t in tensors if t is not None]
+        self._add_node(name, grid, block_dim, present, [(-1, -1, -1)] * len(present), params, counters=1,
+                       buf_slots=[self._tensor_slot(t) if t is not None else -1 for t in tensors])
+
+    def gpt_oss_rmsnorm_layer(self, input: DTensor, weight: DTensor, output: DTensor, eps: float,
+                           block_dim: tuple = (256, 1, 1)):
+        """RMSNorm of each token, bf16 in and out: task x = row x. params = [H, eps bits]."""
+        T, H = self._tokens(input.dim(0)), input.dim(1)
+        self._dtypes("gpt_oss_rmsnorm_layer", input=(input, bfloat16), weight=(weight, bfloat16), output=(output, bfloat16))
+        self._gpt_oss_node("gpt_oss_rmsnorm", (T, 1, 1), [input, weight, output], [H, float_bits(eps)], block_dim)
+
+    def gpt_oss_mxfp8_quant_layer(
+        self,
+        input: DTensor,     # h2 [T, 2880] fp16 (bf16 is also supported)
+        output: DTensor,    # z_q [T, 2944] uint8; its buffer includes 23 MXFP8 scale chunks
+        block_dim: tuple = (256, 1, 1),
+    ):
+        """Quantize GPT-OSS-120B h2 for a static MXFP4 expert task.
+
+        One task handles 128 K values. Each group of 32 gets an E4M3 scale
+        exponent `ceil_log2(amax / 448)`, clamped to [-127, 127], and a packed
+        UE8M0 byte. The output buffer is E4M3 [T, 2944] followed by 23 chunks
+        of 512 bytes; token t's four K32 exponents are word t / 32 of row t % 32 (the
+        TCGEN05 scale layout), the other bytes zero. The final
+        64 input columns are padded with zero. T must be a static bucket of
+        8, 16, 32 or 64. An input produced earlier in this graph is waited on via
+        its completion counter; an exchange-buffer input is rejected.
+        """
+        from .compiler import graph_nodes, producer_of
+
+        T, L = self._tokens(input.dim(0)), input.dim(1)
+        PAD = 2944
+        if T not in (8, 16, 32, 64):
+            raise ValueError(
+                "gpt_oss_mxfp8_quant_layer: GPT-OSS token bucket must be 8, 16, 32 or 64"
+            )
+        if input.dtype not in (float16, bfloat16):
+            self._dtypes("gpt_oss_mxfp8_quant_layer", input=(input, float16))
+        self._dtypes("gpt_oss_mxfp8_quant_layer", output=(output, uint8))
+        assert input.num_dims == 2 and L == 2880
+        assert (output.dim(0), output.dim(1)) == (T, PAD)
+        p = producer_of(input, graph_nodes(self))
+        if p is not None and p.info["exchange"]:
+            raise ValueError(
+                "gpt_oss_mxfp8_quant_layer: h2 cannot be read from an exchange buffer"
+            )
+        if p is not None and p.info["counter"] < 0:
+            raise ValueError(
+                f"gpt_oss_mxfp8_quant_layer: h2 producer {p.name} has no completion counter"
+            )
+        input_slot = (
+            -1 if p is not None and p.info["buf"] >= 0 else self._tensor_slot(input)
+        )
+        self._add_node(
+            "gpt_oss_mxfp8_quant",
+            (PAD // 128, 1, 1),
+            block_dim,
+            [input, output],
+            [(1, -1, -1) if p is None else (-1, -1, -1), (1, -1, -1)],
+            [L, PAD, int(input.dtype == float16)],
+            out_buffer=lambda n: (zq_bytes(T, PAD), 0xFF, False),
+            exchange=True,
+            counters=1,
+            buf_slots=[input_slot],
+        )
+
+    def gpt_oss_moe_experts_layer(
+        self,
+        z_q: DTensor, routing: DTensor, topk_w: DTensor, x1: DTensor,
+        w13: DTensor, w13_scales: DTensor, w2: DTensor, w2_scales: DTensor,
+        b13: DTensor, b2: DTensor, output: DTensor,
+        block_dim: tuple = (256, 1, 1),
+    ):
+        """Run GPT-OSS-120B MXFP8 x MXFP4 experts as one static MPK node.
+
+        The task consumes the exchange-buffer output of
+        gpt_oss_mxfp8_quant_layer and rank-coded routing from gpt_oss_gate_layer.
+        The padded MXFP4 banks use 128x128 TMA tiles and 512-byte TCGEN05
+        scale chunks. It writes the final BF16 residual sum directly to output.
+        """
+        from .compiler import graph_nodes, producer_of
+
+        T, K = self._tokens(z_q.dim(0)), topk_w.dim(1)
+        E, L, PAD = routing.dim(0), output.dim(1), 2944
+        self._dtypes(
+            "gpt_oss_moe_experts_layer", z_q=(z_q, uint8), routing=(routing, int32),
+            topk_w=(topk_w, float32), x1=(x1, bfloat16),
+            w13=(w13, uint8), w13_scales=(w13_scales, uint8),
+            w2=(w2, uint8), w2_scales=(w2_scales, uint8),
+            b13=(b13, bfloat16), b2=(b2, bfloat16), output=(output, bfloat16))
+        if T not in (8, 16, 32, 64) or (K, E, L, PAD) != (4, 128, 2880, 2944):
+            raise ValueError(
+                "gpt_oss_moe_experts_layer: this static task requires T in (8, 16, 32, 64), K=4, "
+                "E=128, hidden=2880, padded width=2944"
+            )
+        dims = lambda t: tuple(t.dim(i) for i in range(t.num_dims))
+        if dims(z_q) != (T, PAD) or dims(routing) != (E, T) or dims(topk_w) != (T, K):
+            raise ValueError("gpt_oss_moe_experts_layer: activation or routing shape mismatch")
+        if dims(x1) != (T, L) or dims(output) != (T, L):
+            raise ValueError("gpt_oss_moe_experts_layer: residual/output must be [T,2880]")
+        w13_tiles, w2_tiles, k_tiles = PAD // 64, PAD // 128, PAD // 128
+        if (dims(w13), dims(w13_scales), dims(w2), dims(w2_scales)) != (
+            (E, w13_tiles, k_tiles, 8192), (E, w13_tiles, k_tiles, 512),
+            (E, w2_tiles, k_tiles, 8192), (E, w2_tiles, k_tiles, 512),
+        ):
+            raise ValueError("gpt_oss_moe_experts_layer: TMA weight bank shape/layout mismatch")
+        if dims(b13) != (E, 2 * PAD) or dims(b2) != (E, PAD):
+            raise ValueError("gpt_oss_moe_experts_layer: expected padded gate/up and down biases")
+
+        nodes = graph_nodes(self)
+        zq_node = producer_of(z_q, nodes)
+        if zq_node is None or zq_node.name not in ("gpt_oss_mxfp8_quant", "gpt_oss_gate") or not zq_node.info["exchange"]:
+            raise ValueError("gpt_oss_moe_experts_layer: z_q must come from the GPT-OSS MXFP8 quantizer or "
+                             "gpt_oss_gate_layer(z_q=True)")
+        route = producer_of(routing, nodes)
+        if route is None or route.name != "gpt_oss_gate":
+            raise ValueError("gpt_oss_moe_experts_layer: routing must come from gpt_oss_gate_layer")
+        if any(producer_of(t, nodes) is not route for t in (topk_w, x1)):
+            raise ValueError("gpt_oss_moe_experts_layer: routing, top-k weights and residual must share gpt_oss_gate")
+        if producer_of(output, nodes) is not None:
+            raise ValueError("gpt_oss_moe_experts_layer: output must be a graph input tensor")
+        if any(n.name in ("moe_experts", "scaled_moe_experts", "gpt_oss_moe_experts") for n in nodes):
+            raise ValueError("gpt_oss_moe_experts_layer: only one expert phase is allowed per static graph")
+
+        NSLOT, KT2 = T * K, PAD // 128
+        hq = self._scratch("gpt_oss_moe_experts.h_q", NSLOT * T * PAD)
+        hsf = self._scratch("gpt_oss_moe_experts.h_q_scales", NSLOT * KT2 * SF_CHUNK, 0)
+        partials = self._scratch("gpt_oss_moe_experts.partials", T * K * L * 4)
+        w13_pieces, w2_pieces = E * w13_tiles * k_tiles, E * w2_tiles * k_tiles
+        maps = [
+            self._map("wblk", ("t", w13), (w13_pieces, 1)),
+            self._map("wblk", ("t", w13), (w13_pieces, 2)),
+            self._map("sf", ("t", w13_scales), (w13_pieces, 1)),
+            self._map("sf", ("t", w13_scales), (w13_pieces, 2)),
+            self._map("wblk", ("t", w2), (w2_pieces, 1)),
+            self._map("wblk", ("t", w2), (w2_pieces, 2)),
+            self._map("sf", ("t", w2_scales), (w2_pieces, 1)),
+            self._map("sf", ("t", w2_scales), (w2_pieces, 2)),
+        ]
+        for kind, offset, map_dims in (
+            ("act8", 0, (PAD, T)),
+            ("act8kt", 0, (PAD, T, 2)),
+            ("sf", T * PAD, (KT2, KT2)),
+        ):
+            first = self._map(kind, ("x", zq_node.info["buf"], offset, 0), map_dims)
+            assert self._map(kind, ("x", zq_node.info["buf"], offset, 1), map_dims) == first + 1
+            maps.append(first)
+        maps.extend([
+            # W2 streams one K tile at a time into a single T*128 activation
+            # stage and one 512-byte scale stage; these map box extents must
+            # therefore stay at one even though the backing buffers span KT2.
+            self._map("act8kt", ("b", hq, 0), (PAD, NSLOT * T, 1)),
+            self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 1)),
+        ])
+        tensors = [z_q, routing, topk_w, x1, w13, w13_scales, w2, w2_scales, b13, b2, output]
+        self._add_node(
+            "gpt_oss_moe_experts", (self._num_sms(), 1, 1), block_dim,
+            tensors, [(-1, -1, -1)] * len(tensors), [L, PAD], one_task_per_sm=True,
+            counters=32 * 2 + NSLOT,
+            buf_slots=[hq, hsf, partials, self._tensor_slot(routing), self._tensor_slot(topk_w),
+                       self._tensor_slot(x1), self._tensor_slot(b13), self._tensor_slot(b2),
+                       self._tensor_slot(output)],
+            map_slots=maps,
+        )
+
+    def gpt_oss_moe_norm_layer(self, input: DTensor, moe_table: DTensor, weight: DTensor, output: DTensor,
+                               sum_out: DTensor, eps: float, top_k: int, gemm2_width: int,
+                               block_dim: tuple = (256, 1, 1)):
+        """Blackwell GPT-OSS with FlashInfer's trtllm-gen MoE run unfinalized (do_finalize=False): its finalize, the
+        residual add and the RMSNorm of each token (tasks/gpt_oss_moe_norm.cuh): task x = row x. sum_out = bf16(input +
+        y), output = bf16(rmsnorm(sum_out) weight), with y finalizeKernel's bf16 output computed from moe_table (int64 [4]:
+        the addresses of gemm2_output [rows, gemm2_width] bf16, expanded_idx_to_permuted_idx [R top_k] int32, the experts'
+        weights [R, top_k] bf16, then R; rows past R add 0), which the host writes after each MoE call.
+        params = [H, eps bits, top_k, gemm2_width]."""
+        T, H = self._tokens(input.dim(0)), input.dim(1)
+        self._dtypes("gpt_oss_moe_norm_layer", input=(input, bfloat16), moe_table=(moe_table, int64),
+                     weight=(weight, bfloat16), output=(output, bfloat16), sum_out=(sum_out, bfloat16))
+        assert moe_table.num_dims == 1 and moe_table.dim(0) == 4, "gpt_oss_moe_norm_layer: moe_table is int64 [4]"
+        assert H % 8 == 0 and 1 <= top_k <= 8 and gemm2_width >= H and gemm2_width % 8 == 0
+        self._gpt_oss_node("gpt_oss_moe_norm", (T, 1, 1), [input, moe_table, weight, output, sum_out],
+                        [H, float_bits(eps), top_k, gemm2_width], block_dim)
+
+    def gpt_oss_rope_append_layer(self, qkv: DTensor, qkv_bias: DTensor, cos: DTensor, sin: DTensor,
+                                  qo_indptr: DTensor, kv_indptr: DTensor, kv_indices: DTensor, last_page_len: DTensor,
+                                  k_cache: DTensor, v_cache: DTensor, seq_lens: DTensor, q_out: DTensor,
+                                  num_q_heads: int, block_dim: tuple = (256, 1, 1)):
+        """Blackwell GPT-OSS with the decode attention outside the layer kernel (FlashInfer's trtllm-gen, past 4K
+        positions): gpt_oss_attention_split's work before its KV loop as a node (tasks/gpt_oss_rope_append.cuh),
+        task x = request x: q_out [T, Q x D] bf16 = its token's q with the bias and RoPE, its K (RoPE) and V into the
+        caches at its position, seq_lens [R] int32 = its positions with the token; the same roundings as the split
+        task's. qkv: the QKV GEMM's fp32 K parts ("store"), qkv_bias [KVH x (Q / KVH + 2) x D] bf16.
+        params = [Q, KVH, D, max seq, page, R]."""
+        pages, page, KVH, D = (k_cache.dim(i) for i in range(4))
+        R = qo_indptr.dim(0) - 1
+        T = self._tokens(q_out.dim(0))
+        assert qkv.dim(0) % T == 0 and qkv_bias.dim(0) == qkv.dim(1) == KVH * (num_q_heads // KVH + 2) * D
+        assert q_out.dim(1) == num_q_heads * D and seq_lens.dim(0) == R and cos.dim(0) % page == 0
+        self._dtypes("gpt_oss_rope_append_layer", qkv=(qkv, float32), qkv_bias=(qkv_bias, bfloat16),
+                     k_cache=(k_cache, bfloat16), v_cache=(v_cache, bfloat16), seq_lens=(seq_lens, int32),
+                     q_out=(q_out, bfloat16))
+        self._gpt_oss_node("gpt_oss_rope_append", (R, 1, 1),
+                        [qkv, qkv_bias, cos, sin, qo_indptr, kv_indptr, kv_indices, last_page_len, k_cache, v_cache,
+                         seq_lens, q_out], [num_q_heads, KVH, D, cos.dim(0), page, R], block_dim)
+
+    def gpt_oss_attention_split_layer(self, qkv: DTensor, k_cache: DTensor, v_cache: DTensor, cos: DTensor, sin: DTensor,
+                                   qo_indptr: DTensor, kv_indptr: DTensor, kv_indices: DTensor, last_page_len: DTensor,
+                                   parts: DTensor, num_q_heads: int, qkv_bias: DTensor = None, window: int = 0,
+                                   output: DTensor = None, sinks: DTensor = None, full_direct: bool = False,
+                                   block_dim: tuple = (256, 1, 1)):
+        """gpt_oss_attention_layer's full attention for decode (a token a request), the KV split FlashDecoding-style as a
+        pool (tasks/gpt_oss_attention_split.cuh): one task per SM; the SMs claim the step's units (request, split: a contiguous
+        range of the request's positions, all KV heads, about GPT_OSS_ATTENTION_UNITS_PER_SM units an SM over the requests
+        in proportion to their lengths) from a queue; each its normalized output and log2-sum-exp into parts, a flat fp32
+        tensor gpt_oss_attention_parts_size long; gpt_oss_attention_merge_layer combines them (and the sinks). qkv_bias
+        [KVH x (Q / KVH + 2) x D] bf16: qkv is the QKV GEMM's fp32 output, the tasks add the bias. The solver models it by
+        its total work (search: a pool). window > 0: a sliding window, each request's positions from its length - window + 1
+        (the tiles from there; kv_indices may be a ring: gpt_oss_next_token_layer's kv_indices_ring). params = [Q, KVH, D,
+        max seq, page, units an SM, P (splits at most), has qkv bias, R(, window(, direct))]. output (with window > 0 and
+        sinks): one split a request, which writes the final output [T, Q x D] bf16 itself (gpt_oss_attention_merge's formula
+        for one split, with the sinks [Q] bf16): no merge node after it (a sliding window's few tiles). full_direct (with
+        window 0, output and sinks; Blackwell GPT-OSS up to 4K positions): the same for full attention, a unit a request
+        and head group (R x head groups units, the head's tiles over the group's warps), no merge."""
+        pages, page, KVH, D = (k_cache.dim(i) for i in range(4))
+        R, nsm = qo_indptr.dim(0) - 1, self._num_sms()
+        # qkv [KP x T, ...]: the QKV GEMM's K parts (store_parts), which the tasks add (T: the graph's earlier layers')
+        assert self.tokens is not None and qkv.dim(0) % self.tokens == 0 and (qkv.dim(0) == self.tokens or qkv_bias is not None)
+        assert cos.dim(0) % page == 0 and page % 32 == 0 and parts.num_dims == 1
+        assert parts.dim(0) == gpt_oss_attention_parts_size(R, num_q_heads, D, nsm)
+        if qkv_bias is None:
+            self._dtypes("gpt_oss_attention_split_layer", qkv=(qkv, bfloat16))
+        else:
+            assert qkv_bias.dim(0) == qkv.dim(1)
+            self._dtypes("gpt_oss_attention_split_layer", qkv=(qkv, float32), qkv_bias=(qkv_bias, bfloat16))
+        self._dtypes("gpt_oss_attention_split_layer", parts=(parts, float32))
+        direct = output is not None
+        assert not direct or ((window > 0 or full_direct) and sinks is not None and qkv_bias is not None), \
+            "direct output: a sliding window (or full_direct), its sinks and the fp32 qkv"
+        assert not full_direct or (direct and window == 0), "full_direct: window 0 and the output"
+        if direct:
+            self._dtypes("gpt_oss_attention_split_layer", output=(output, bfloat16), sinks=(sinks, bfloat16))
+        tensors = [qkv, k_cache, v_cache, cos, sin, qo_indptr, kv_indptr, kv_indices, last_page_len, qkv_bias, None,
+                   parts] + ([sinks, output] if direct else [])   # the output last: the node's output (graph.cc)
+        present = [t for t in tensors if t is not None]
+        # the cached tiles by TMA (the caches as [pages x page, KVH x D] bf16, a box 32 rows x one head); B200, the same
+        # outputs bit for bit as the cp.async loads (GPTOSS_ATTN_TMA=0), 1-2% faster past 64K positions a request
+        kv_maps = () if os.environ.get("GPTOSS_ATTN_TMA", "1") != "1" else tuple(
+            self._map("kvrow", ("t", c), (pages * page, KVH * D * 2, 32)) for c in (k_cache, v_cache))
+        self._add_node("gpt_oss_attention_split", (nsm, 1, 1), block_dim, present, [(-1, -1, -1)] * len(present),
+                       [num_q_heads, KVH, D, cos.dim(0), page, gpt_oss_attention_units_per_sm(),
+                        gpt_oss_attention_max_splits(nsm, R), int(qkv_bias is not None), R]
+                       + ([window] if window or direct else []) + ([1] if direct else []),
+                       one_task_per_sm=True, counters=64, map_slots=kv_maps,
+                       buf_slots=[self._tensor_slot(t) if t is not None else -1 for t in tensors])
+
+    def gpt_oss_attention_merge_layer(self, parts: DTensor, qo_indptr: DTensor, output: DTensor, num_q_heads: int,
+                                   sinks: DTensor = None, block_dim: tuple = (256, 1, 1)):
+        """The output of gpt_oss_attention_split_layer from its splits (tasks/gpt_oss_attention_merge.cuh), with the per-head
+        sinks: task (x, y) = request x (its one token), query heads [HPT y, HPT y + HPT): HPT = 1 (a CTA a head: a
+        request has many splits) when that grid fits the SMs, else 8. params = [Q, D, P (splits at most), has_sink, HPT, R
+        (requests)]."""
+        D, R, nsm = output.dim(1) // num_q_heads, qo_indptr.dim(0) - 1, self._num_sms()
+        self._tokens(output.dim(0))
+        hpt = 1 if R * num_q_heads <= nsm else 8
+        self._gpt_oss_node("gpt_oss_attention_merge", (R, num_q_heads // hpt, 1), [parts, qo_indptr, sinks, output],
+                        [num_q_heads, D, gpt_oss_attention_max_splits(nsm, R), int(sinks is not None), hpt, R], block_dim)
+
+    def gpt_oss_gate_layer(self, o: DTensor, o_bias: DTensor, residual: DTensor, norm_weight: DTensor, router: DTensor,
+                        router_bias: DTensor, num_tokens: DTensor, x1: DTensor, h: DTensor, weights: DTensor,
+                        routing_indices: DTensor, eps: float, router_splits: int = None,
+                        h_mxfp8: int = 0, logits_only: bool = False, z_q: bool = False,
+                        block_dim: tuple = (256, 1, 1)):
+        """What sits between o_proj and the routed experts, for one token a task (tasks/gpt_oss_gate.cuh): x1 = bf16(o +
+        o_bias + residual), h = f16(RMSNorm(x1)), the router logits, the token's top-k (softmax, renormalized): its weights
+        [T, TOPK] fp32 and routing column [E, T] i32. Outputs: x1, h, weights, routing_indices (graph.cc: gpt_oss_gate's
+        four). Grid (T, S, 1): a token's router over S
+        tasks, E / S experts each (S > 1: their logits through the routing column; the token's last task takes the top-k).
+        S is a changeable grid dim (E / S a multiple of the task's warps, their router rows in one SM's shared memory): the
+        plan picks it; router_splits is the default grid's (None: the smallest that fits). h_mxfp8 = HS: h as MXFP8 (FlashInfer's
+        MXFP8-activation MoE input) in a uint8 h of T x HS x 33 / 32 bytes: bf16(h) as e4m3 in rows of HS (columns past H
+        not written), then the UE8M0 scales [T][HS / 32]. o may be o_proj's K parts ("store", store_parts), which the task
+        adds. logits_only: no top-k; routing_indices holds bf16(logit + bias) [T][E] at its start (an outside MoE's routing
+        takes the top-k: FlashInfer's), weights untouched. z_q: h is the native experts' z_q (uint8 [T, ZQW], ZQW = 2944),
+        gpt_oss_mxfp8_quant's output of f16(h) bit for bit, in this node's exchange buffer (that node left out;
+        gpt_oss_moe_experts_layer takes it from here). params = [H, E, TOPK, eps bits[, HS (0: f16 h), logits only[, ZQW]]]."""
+        T, H, E, TOPK = self._tokens(residual.dim(0)), o.dim(1), router.dim(0), weights.dim(1)
+        assert o.dim(0) % T == 0, "gpt_oss_gate_layer: o [P x T, H] (o_proj's K parts, store_parts)"
+        assert E % 32 == 0 and E <= 256, "gpt_oss_gate: experts a multiple of 32, at most 256 (32 a router warp)"
+        warps = block_dim[0] // 32
+        # a task's E / S router rows in shared memory (H x 2 B each): at most what one SM has, in whole warps' worth
+        max_units = (227 * 1024 - 1024) // (2 * H) // warps
+        fits = [s for s in range(1, E // warps + 1) if E % (s * warps) == 0 and E // (s * warps) <= max_units]
+        S = router_splits or (fits[0] if fits else 0)
+        if S not in fits:
+            raise ValueError(f"gpt_oss_gate_layer: router_splits {S}: E ({E}) / S experts a multiple of the task's warps, "
+                             f"their rows in one SM's shared memory (S in {fits})")
+        self._dtypes("gpt_oss_gate_layer", o=(o, float32), residual=(residual, bfloat16), router=(router, bfloat16),
+                     x1=(x1, bfloat16), h=(h, (float16, uint8)), weights=(weights, float32))
+        HS = h_mxfp8
+        assert HS == 0 or (HS >= H and HS % 32 == 0), "gpt_oss_gate_layer: padded h rows of at least H, a multiple of 32"
+        ZQW = 2944 if z_q else 0
+        if z_q:
+            assert not (h_mxfp8 or logits_only) and H == 2880 and T in (8, 16, 32, 64), \
+                "gpt_oss_gate_layer: z_q (GPT-OSS-120B, a token bucket) in place of MXFP8 h or the logits only"
+            assert h.dtype == uint8 and (h.dim(0), h.dim(1)) == (T, ZQW), "gpt_oss_gate_layer: z_q h is uint8 [T, 2944]"
+        elif h_mxfp8:
+            assert h.dtype == uint8 and h.dim(0) * h.dim(1) == T * HS * 33 // 32, "h_mxfp8: uint8 h of T HS 33 / 32 bytes"
+        else:
+            assert h.dtype == float16 and h.dim(1) == H
+        present = [o, o_bias, residual, norm_weight, router, router_bias, num_tokens, x1, h, weights, routing_indices]
+        self._add_node("gpt_oss_gate", (T, S, 1), block_dim, present, [(-1, -1, -1)] * len(present),
+                       [H, E, TOPK, float_bits(eps)] + ([HS, int(logits_only)] if HS or logits_only or ZQW else []) +
+                       ([ZQW] if ZQW else []),
+                       counters=1 + T,
+                       **(dict(out_buffer=lambda n: (zq_bytes(T, ZQW), 0xFF, False), exchange=True, out_tensor=h)
+                          if z_q else {}),
+                       # S: E / S experts, whole warps' worth; the logits only: up to 8 tokens a task (grid x T / tokens)
+                       changeable_grid_dims={1: (warps, 1, max_units, E), **({0: (1, 1, 8, T)} if logits_only else {})},
+                       buf_slots=[self._tensor_slot(t) for t in present])
+
+    def gpt_oss_next_token_layer(self, logits: DTensor, embed: DTensor, prompt: DTensor, x_next: DTensor, tokens: DTensor,
+                              kv_indptr: DTensor, last_page_len: DTensor, kv_indices: DTensor, page_size: int,
+                              num_tasks: int = None, kv_indices_ring: DTensor = None, ring_pages: int = 0,
+                              block_dim: tuple = (256, 1, 1)):
+        """Greedy decoding's step from the head to the next step's layers, R requests (tasks/gpt_oss_next_token.cuh): with p
+        the position of request r's step that made its logits (row r; from the page table), its token at p + 1 is
+        prompt[r][p + 1] while p + 1 < P, else the argmax of logits row r (torch's: the first maximum), stored to
+        tokens[r][p + 1 - P]; a negative prompt token is the argmax too, stored over it (prompts of different lengths: -1
+        past each one's length); its embedding row goes to x_next row r and the page table (kv_indptr [R + 1], last_page_len
+        [R], kv_indices: request r's pages r MP .. in order, MP = kv_indices.dim(0) / R) advances to p + 1. prompt [R, P],
+        tokens [R, G] i64. Outputs: x_next, tokens, kv_indptr, last_page_len, kv_indices (graph.cc: gpt_oss_next_token's
+        five). num_tasks: about that many tasks share the argmax (the last one to finish the rest), each 256 PER logits a
+        row; default one an SM (H100 GPT-OSS head, one request: its tail after lm_head 3.8 us at 132 tasks, 4.3 at 50).
+        kv_indices_ring (kv_indices' shape) with ring_pages RP: a second page table, request r's page j at r RP + j % RP
+        (sliding-window layers' caches of R RP pages; RP pages must cover the window and the step's page), a sixth output.
+        params = [V, H, P, G, page, PER, R, MP, RP]."""
+        V, H, R, P, G = logits.dim(1), embed.dim(1), prompt.dim(0), prompt.dim(1), tokens.dim(1)
+        assert embed.dim(0) == V and x_next.dim(1) == H and tokens.dim(0) == R and R <= logits.dim(0) and \
+            R <= x_next.dim(0) and kv_indptr.dim(0) == R + 1 and last_page_len.dim(0) == R and \
+            kv_indices.dim(0) % R == 0, "gpt_oss_next_token_layer: R requests' prompts, tokens and page table"
+        self._dtypes("gpt_oss_next_token_layer", logits=(logits, float32), embed=(embed, bfloat16),
+                     x_next=(x_next, bfloat16))
+        present = [logits, embed, prompt, x_next, tokens, kv_indptr, last_page_len, kv_indices]
+        assert (kv_indices_ring is None) == (ring_pages == 0), "gpt_oss_next_token_layer: kv_indices_ring with ring_pages"
+        if kv_indices_ring is not None:
+            assert kv_indices_ring.dim(0) == kv_indices.dim(0)
+            present.append(kv_indices_ring)
+        per = -(-V // (block_dim[0] * (num_tasks or self._num_sms())))
+        self._add_node("gpt_oss_next_token", (-(-V // (block_dim[0] * per)), 1, 1), block_dim, present,
+                       [(-1, -1, -1)] * len(present), [V, H, P, G, page_size, per, R, kv_indices.dim(0) // R, ring_pages],
+                       counters=2 + 2 * R, buf_slots=[self._tensor_slot(t) for t in present])
+
     # ---- the generated layer (static_schedule.py) ----
     def compile_static(self, schedule_paths, gpu_tensors=None, out_dir=None, extra_flags=None, profile=False, device=0,
-                       rank=None, exchange=None):
+                       rank=None, exchange=None, build_only=False):
         """Build the graph as it is now, one schedule.json per GPU (static_schedule.compile_static); profile: the timing build
         (per-task start / end stamps, static_harness.Harness.task_times); device: the CUDA device of GPU 0. rank / exchange:
         GPU `rank` alone in this process with the caller's exchange region (multicast address, local address[, every rank's
         address]), e.g. one TP rank of a serving framework (exchange_region_bytes)."""
         from .static_schedule import compile_static
         return compile_static(self, schedule_paths, gpu_tensors, out_dir, extra_flags=extra_flags, profile=profile,
-                              device=device, rank=rank, exchange=exchange)
+                              device=device, rank=rank, exchange=exchange, build_only=build_only)
 
     def exchange_region_bytes(self) -> int:
         """The exchange region a rank-alone build needs from its caller (compile_static rank / exchange): both sets."""

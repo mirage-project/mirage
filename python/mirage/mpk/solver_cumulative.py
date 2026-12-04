@@ -14,7 +14,10 @@ their lengths adding up to its work (sum_k (end - join_k) >= work: solver.py's n
 join_k >= its opening. A task before the pool ends by the pool's end, a task after it starts then. The assignment puts the
 participations with a length on different SMs (they all overlap just before the end) and the empty ones on the other SMs, so
 every SM gets exactly one, after its own earlier tasks and before its later ones: solver.py's per-SM rule. The joins are
-sorted (join_0 <= join_1 <= ...): any order of them is the same plan. One pool per GPU set.
+sorted (join_0 <= join_1 <= ...): any order of them is the same plan. Several pools in a GPU set (chained pools: GPT-OSS's split
+attention, then its MoE experts, each one task per SM): every task's side of each pool is fixed (Pool.before / after: no
+choice), and the assignment gives every SM one participation of each pool (all of a pool's participations overlap just before its
+end); the plan lists each SM's tasks between its pool entries by those sides.
 
 The placement rules of solver.py (8-11):
   8 same_sm (a, b), b right after a on a's SM: when both are used one interval [start a, end b] holds an SM instead of theirs
@@ -45,14 +48,18 @@ class NeedsPerSM(RuntimeError):
 
 
 def assign_sms(intervals: List[Tuple[tuple, int, int]], num_sms: int, max_tasks_per_sm: int,
-               joins: Optional[List[int]] = None, paired: frozenset = frozenset()) -> Tuple[List[List[str]], List[int]]:
+               joins: Optional[List[int]] = None, paired: frozenset = frozenset(),
+               pool_joins: Optional[List[List[int]]] = None) -> Tuple[List[List[str]], list]:
     """intervals = [(task ids, start, end)] (ticks; several ids: tasks that run one right after the other on one SM), at most
     num_sms overlapping at any time (with the pool's participations) -> (per SM its task ids in start order, per SM its join
     time). Greedy by start time onto a free SM, the free SM with the
     fewest tasks first. joins: a pool's participations [join, pool end] (all ending at the same time); the ones with a length
     take part in the greedy assignment (not counted in max_tasks_per_sm, not in the lists), the empty ones go to the SMs left
     without one. paired: the cluster pairs' tasks, each onto a free SM that has held none of them (else NeedsPerSM); the
-    other items first onto the free SMs that have."""
+    other items first onto the free SMs that have. pool_joins (chained pools, instead of joins): per pool its participations;
+    returns per pool the SMs' joins."""
+    if pool_joins is not None:
+        return _assign_sms_pools(intervals, num_sms, max_tasks_per_sm, pool_joins, paired)
     lists = [[] for _ in range(num_sms)]
     sm_join = [None] * num_sms
     busy = []                                        # heap of (end, sm) of the SMs running a task
@@ -88,6 +95,41 @@ def assign_sms(intervals: List[Tuple[tuple, int, int]], num_sms: int, max_tasks_
     if joins:   # the empty participations: the SMs without one join at the pool's end
         sm_join = [pool_end if j is None else j for j in sm_join]
     return lists, sm_join
+
+
+def _assign_sms_pools(intervals, num_sms: int, max_tasks_per_sm: int, pool_joins: List[List[int]], paired: frozenset):
+    """assign_sms with several pools: the participations with a length of every pool take part in the greedy assignment (each
+    [join, that pool's end]); an SM never gets two of one pool (they all overlap just before its end); the empty ones go to the
+    SMs left without one of that pool."""
+    lists = [[] for _ in range(num_sms)]
+    sm_join = [[None] * num_sms for _ in pool_joins]
+    busy, held = [], [False] * num_sms
+    free = {False: [(0, sm) for sm in range(num_sms)], True: []}
+    ends = [max(js) for js in pool_joins]
+    items = [(s, e, 0, tid) for tid, s, e in intervals]
+    items += [(j, ends[p], 1, (p, k)) for p, js in enumerate(pool_joins) for k, j in enumerate(js) if j < ends[p]]
+    for s, e, kind, item in sorted(items, key=lambda x: (x[0], x[1], x[2])):
+        while busy and busy[0][0] <= s:
+            _, sm = heapq.heappop(busy)
+            heapq.heappush(free[held[sm]], (len(lists[sm]), sm))
+        pair = kind == 0 and any(tid in paired for tid in item)
+        heap = free[False] if pair or not free[True] else free[True]
+        if not heap:
+            if pair and free[True]:
+                raise NeedsPerSM(f"solver_cumulative: at time {s} every free SM has held a cluster pair task ({item})")
+            raise RuntimeError(f"solver_cumulative: more than {num_sms} tasks at time {s} ({item})")
+        n, sm = heapq.heappop(heap)
+        held[sm] = held[sm] or pair
+        if kind == 1:
+            if sm_join[item[0]][sm] is not None:
+                raise RuntimeError(f"solver_cumulative: SM {sm} would join pool {item[0]} twice")
+            sm_join[item[0]][sm] = s
+        else:
+            if n + len(item) > max_tasks_per_sm:
+                raise RuntimeError(f"solver_cumulative: SM {sm} would get more than {max_tasks_per_sm} tasks")
+            lists[sm].extend(item)
+        heapq.heappush(busy, (e, sm))
+    return lists, [[ends[p] if j is None else j for j in js] for p, js in enumerate(sm_join)]
 
 
 def pair_sms(lists: List[List[str]], sm_join: Optional[List[int]], cluster_pairs: List[Tuple[str, str]],
@@ -127,8 +169,16 @@ def solve(groups: Dict[str, List[Dict[int, str]]], tasks: List[SolverTask], deps
     """solver.solve's interface and result. Rules 1, 3, 5, 6, 7 as there; rule 2 is one cumulative resource of num_sms per
     GPU set (plus, for a given plan, its SM order); rule 4: a pool's participations in that resource; rules 8-11 as in the
     module docstring (NeedsPerSM when the plan needs solver.py)."""
-    if len({p.gpu_set for p in pools}) < len(pools):
-        raise NotImplementedError("solver_cumulative: more than one pool in a GPU set")
+    chained = len({p.gpu_set for p in pools}) < len(pools)   # several pools in a GPU set: every task's sides fixed
+    if chained:
+        for p in pools:
+            sides = set(p.after or ()) | set(p.inputs) | set(p.before or ())
+            free_tasks = [t.id for t in tasks if t.gpu_set == p.gpu_set and t.id not in sides]
+            if free_tasks:
+                raise NotImplementedError(f"solver_cumulative: chained pools need every task's side of each pool fixed; pool "
+                                          f"{p.id} leaves {len(free_tasks)} free ({free_tasks[:3]} ...)")
+        if cluster_pairs or same_sm or same_group or near or sm_group is not None:
+            raise NotImplementedError("solver_cumulative: chained pools with placement rules")
     model = cp_model.CpModel()
     fixed_options = fixed_options or {}
     horizon = ticks(sum(t.duration_us + t.first_extra_us + t.prefetch_us for t in tasks) + sum(p.work_us for p in pools)
@@ -250,14 +300,15 @@ def solve(groups: Dict[str, List[Dict[int, str]]], tasks: List[SolverTask], deps
                 same_group_if(a, b, [used[a], used[b], far.Not()])
                 model.Add(end[b] >= end[a] + length[b] + ticks(us)).OnlyEnforceIf([used[a], used[b], far])
     # ---- rule 4: a pool = num_sms participations [join_k, end] in its GPU set's resource
-    post = {}                                        # task id -> 1, 0 or a yes/no: runs after the pool on its SM
+    posts = {}                                       # pool id -> {task id -> 1, 0 or a yes/no: runs after the pool on its SM}
     pool_vars = {}                                   # pool id -> (opens, joins, ends)
     for p in pools:
+        post = posts[p.id] = {}
         opens = model.NewIntVar(0, horizon, f"open_{p.id}")
         for tid in p.inputs:
             if tid in by_id:
                 model.Add(opens >= end[tid]).OnlyEnforceIf(used[tid])
-        after, inputs = set(p.after or ()), set(p.inputs)
+        after, inputs = set(p.after or ()), set(p.inputs) | (set(p.before or ()) if chained else set())
         for t in tasks:
             if t.gpu_set != p.gpu_set:
                 continue
@@ -310,12 +361,13 @@ def solve(groups: Dict[str, List[Dict[int, str]]], tasks: List[SolverTask], deps
         if len(iv) > len(sms_of[gr]):
             model.AddCumulative(iv, [1] * len(iv), len(sms_of[gr]))
     for a, b in nxt.items():                         # rule 8: the pool is not between a and b
-        pa, pb = post.get(a), post.get(b)
-        if pa is not None and pb is not None:
-            if not (isinstance(pa, int) and isinstance(pb, int)):
-                model.Add(pa == pb).OnlyEnforceIf(both_of[a])
-            elif pa != pb:
-                model.Add(both_of[a] == 0)
+        for post in posts.values():
+            pa, pb = post.get(a), post.get(b)
+            if pa is not None and pb is not None:
+                if not (isinstance(pa, int) and isinstance(pb, int)):
+                    model.Add(pa == pb).OnlyEnforceIf(both_of[a])
+                elif pa != pb:
+                    model.Add(both_of[a] == 0)
     for per_sm in (fixed_lists or {}).values():      # a given plan: each SM runs its tasks in the given order
         for sm_list in per_sm:
             for a, b in zip(sm_list, sm_list[1:]):
@@ -365,6 +417,11 @@ def solve(groups: Dict[str, List[Dict[int, str]]], tasks: List[SolverTask], deps
     pool_of = {p.gpu_set: p.id for p in pools}
     lists, pool_times = {}, {}
     for g in gpu_sets:
+        if chained:
+            lists[g], pool_times_g = _chained_lists(g, pools, pool_vars, solver, holders, fixed_lists, num_sms,
+                                                    max_tasks_per_sm, us)
+            pool_times.update(pool_times_g)
+            continue
         pid = pool_of.get(g)
         joins = [solver.Value(j) for j in pool_vars[pid][1]] if pid else None
         if fixed_lists:
@@ -390,6 +447,25 @@ def solve(groups: Dict[str, List[Dict[int, str]]], tasks: List[SolverTask], deps
             o, _, e = pool_vars[pid]
             pool_times[pid] = {"open": us(solver.Value(o)), "joins": [us(j) for j in sm_join], "end": us(solver.Value(e))}
     times = {t.id: (us(solver.Value(start[t.id])), us(solver.Value(end[t.id]))) for t in live}
-    post_ids = {tid for tid, v in post.items() if solver.Value(used[tid]) and (v == 1 if isinstance(v, int) else solver.Value(v))}
+    post_of = {pid: {tid for tid, v in post.items() if solver.Value(used[tid]) and (v == 1 if isinstance(v, int) else solver.Value(v))}
+               for pid, post in posts.items()}
+    post_ids = set().union(*post_of.values()) if post_of else set()
     return Result(solver.StatusName(status), us(solver.Value(C)), us(solver.BestObjectiveBound()), solve_s, chosen, lists, times,
-                  post_ids, pool_times)
+                  post_ids, pool_times, post_of if chained else None)
+
+
+def _chained_lists(g, pools, pool_vars, solver, holders, fixed_lists, num_sms, max_tasks_per_sm, us):
+    """GPU set g's per-SM lists and pool times with chained pools (no placement rules): the given lists, or the greedy
+    assignment of the holders and every pool's participations (_assign_sms_pools)."""
+    mine = [p for p in pools if p.gpu_set == g]
+    pool_joins = [[solver.Value(j) for j in pool_vars[p.id][1]] for p in mine]
+    if fixed_lists:
+        lists = [list(sm_list) for sm_list in fixed_lists.get(g, [])]
+        sm_joins = pool_joins
+    else:
+        items = [(ids, solver.Value(s), solver.Value(e)) for ids, s, _, e, present, hg in holders
+                 if hg == g and solver.Value(present)]
+        lists, sm_joins = assign_sms(items, num_sms, max_tasks_per_sm, pool_joins=pool_joins)
+    times = {p.id: {"open": us(solver.Value(pool_vars[p.id][0])), "joins": [us(j) for j in sm_joins[i]],
+                    "end": us(solver.Value(pool_vars[p.id][2]))} for i, p in enumerate(mine)}
+    return lists, times

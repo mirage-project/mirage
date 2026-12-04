@@ -299,6 +299,16 @@ enum TaskType {
   // RMSNorm of the rows a counted residual_add node wrote: the next sublayer's
   // input in the same kernel (tasks/row_rmsnorm.cuh).
   TASK_ROW_RMSNORM_SM100 = 531,
+  // GPT-OSS-120B on Blackwell (tasks/gpt_oss_*.cuh)
+  TASK_GPT_OSS_RMSNORM_SM100 = 532,
+  TASK_GPT_OSS_ATTENTION_SPLIT_SM100 = 533,
+  TASK_GPT_OSS_ATTENTION_MERGE_SM100 = 534,
+  TASK_GPT_OSS_GATE_SM100 = 535,
+  TASK_GPT_OSS_NEXT_TOKEN_SM100 = 538,
+  TASK_GPT_OSS_MOE_EXPERTS_SM100 = 541,
+  TASK_GPT_OSS_MXFP8_QUANT_SM100 = 542,
+  TASK_GPT_OSS_MOE_NORM_SM100 = 543,
+  TASK_GPT_OSS_ROPE_APPEND_SM100 = 544,
   TASK_STATIC_TASK_END = 549, // end placeholder, not a real task
 };
 

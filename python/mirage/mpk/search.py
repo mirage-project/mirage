@@ -224,6 +224,7 @@ def search_plan(pk, cost, time_limit_s: float = 60.0, workers: int = 16, given: 
         succ = {}
         for a, b in set_deps:
             succ.setdefault(a, []).append(b)
+        mine = []
         for n in nodes:
             if is_pool(n):
                 after, stack = set(), list(pool_readers.get(n.graph_idx, ()))   # the pool's readers and everything after them
@@ -232,8 +233,11 @@ def search_plan(pk, cost, time_limit_s: float = 60.0, workers: int = 16, given: 
                     if t not in after:
                         after.add(t)
                         stack += succ.get(t, [])
-                pools.append(Pool(f"{n.graph_idx}@{gpu_set}", gpu_set, cost.pool_us(n), sorted(pool_inputs.get(n.graph_idx, ())),
-                                  sorted(after)))
+                mine.append(Pool(f"{n.graph_idx}@{gpu_set}", gpu_set, cost.pool_us(n), sorted(pool_inputs.get(n.graph_idx, ())),
+                                 sorted(after)))
+        if len(mine) > 1:   # chained pools (solver_cumulative): every task's side of each pool, through the other pools
+            chain_sides(mine, set_deps)
+        pools += mine
         # concurrent groups: the tasks of one option of a node with concurrent_along_axis that differ only in that axis
         for n in nodes:
             a = n.info["concurrent_along_axis"]
@@ -305,8 +309,9 @@ def search_plan(pk, cost, time_limit_s: float = 60.0, workers: int = 16, given: 
             print(f"search: {e}; solver.solve instead", flush=True)
         return solve(*args, concurrent=together, hint=hint, **rules)
 
-    if given:
-        result = solve(groups, tasks, deps, pools, list(gpu_sets), num_sms, max_placed_per_sm,
+    if given:   # chained pools (several in a GPU set): solver_cumulative's model, solver.py has one pool a set
+        exact = solver_cumulative.solve if len({p.gpu_set for p in pools}) < len(pools) else solve
+        result = exact(groups, tasks, deps, pools, list(gpu_sets), num_sms, max_placed_per_sm,
                        min(time_limit_s, 300) if start_from else time_limit_s, workers,
                        fixed_options=fixed_options, fixed_lists=fixed_lists, concurrent=together, fixed_post=fixed_post)
     else:
@@ -328,18 +333,31 @@ def search_plan(pk, cost, time_limit_s: float = 60.0, workers: int = 16, given: 
     grids = {n.graph_idx: as_grid(result.chosen[n.graph_idx]) for n in nodes if n.info["changeable_grid_dims"]}
     pool_nodes = [n.graph_idx for n in nodes if is_pool(n)]
     after_pool = result.post
+    if result.posts:   # chained pools: in chain order (a later pool's post set holds fewer tasks); a task's segment = the pools
+        # it runs after; each SM: segment 0, pool 0, segment 1, pool 1, ...
+        pool_nodes = sorted(pool_nodes, key=lambda k: -sum(len(v) for pid, v in result.posts.items()
+                                                          if pid.split("@")[0] == str(k)))
+        seg_of = lambda tid, gs: sum(tid in result.posts[f"{k}@{gs}"] for k in pool_nodes)
     lists = [None] * num_gpus
     for gpu_set, gpus in gpu_sets.items():
         for gpu in gpus:
             per_sm = []
             for sm, sm_list in enumerate(result.lists[gpu_set]):
                 before, after = [], []
+                segs = [[] for _ in range(len(pool_nodes) + 1)]
                 for tid in sm_list:
                     node, opt, rel = where[tid]
                     n = by_idx[node]
                     lo = owned_positions(n, as_grid(opt)[0], gpu, num_gpus)[0]
-                    (after if tid in after_pool else before).append((node, (rel[0] + lo,) + tuple(rel[1:])))
-                per_sm.append(before + [(k, (sm, 0, 0)) for k in pool_nodes] + after)
+                    entry = (node, (rel[0] + lo,) + tuple(rel[1:]))
+                    if result.posts:
+                        segs[seg_of(tid, gpu_set)].append(entry)
+                    else:
+                        (after if tid in after_pool else before).append(entry)
+                if result.posts:
+                    per_sm.append(segs[0] + [e for k, seg in zip(pool_nodes, segs[1:]) for e in [(k, (sm, 0, 0))] + seg])
+                else:
+                    per_sm.append(before + [(k, (sm, 0, 0)) for k in pool_nodes] + after)
             lists[gpu] = per_sm
     summary = {"status": result.status, "predicted_us": result.predicted_us, "bound_us": result.bound_us,
                "solve_s": result.solve_s, "grids": {f"{by_idx[k].name}#{k}": list(v) for k, v in grids.items()}}
@@ -347,6 +365,43 @@ def search_plan(pk, cost, time_limit_s: float = 60.0, workers: int = 16, given: 
     summary["candidates"], summary["timeline"] = prediction(nodes, all_options, options, own, by_producer, is_pool, result, where,
                                                             gpu_sets, pools)
     return {"grids": grids, "lists": lists}, summary
+
+
+def chain_sides(pools: List[Pool], set_deps: List[Tuple[str, str]]) -> None:
+    """Chained pools of one GPU set: each pool's before (its inputs and every placed task they wait for) and after (its readers'
+    descendants) closed over the other pools: a pool whose inputs run after pool q also runs after q, so q's before is before it
+    and its after is after q. Sets Pool.before and extends Pool.after; raises when a task would be on both sides of a pool or
+    the pools are not one chain (every pair ordered)."""
+    pred = {}
+    for a, b in set_deps:
+        pred.setdefault(b, []).append(a)
+    for p in pools:
+        before, stack = set(), list(p.inputs)
+        while stack:
+            t = stack.pop()
+            if t not in before:
+                before.add(t)
+                stack += pred.get(t, [])
+        p.before, p.after = before, set(p.after)
+    changed = True
+    while changed:
+        changed = False
+        for p in pools:
+            for q in pools:
+                if p is not q and p.before & q.after:   # p runs after q
+                    add_b, add_a = (q.before | set(q.inputs)) - p.before, p.after - q.after
+                    if add_b or add_a:
+                        p.before |= add_b
+                        q.after |= add_a
+                        changed = True
+    for p in pools:
+        if p.before & p.after:
+            raise ValueError(f"chained pools: tasks on both sides of pool {p.id}: {sorted(p.before & p.after)[:3]}")
+        for q in pools:
+            if p is not q and not (p.before & q.after or q.before & p.after):
+                raise ValueError(f"chained pools: pools {p.id} and {q.id} are not ordered")
+    for p in pools:
+        p.before, p.after = sorted(p.before), sorted(p.after)
 
 
 def prediction(nodes, all_options, options, own, by_producer, is_pool, result, where, gpu_sets, pools) -> Tuple[list, dict]:
