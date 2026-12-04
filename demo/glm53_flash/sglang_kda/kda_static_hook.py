@@ -13,7 +13,7 @@ with post_attention_layernorm). It patches:
                                     the smallest T >= n; n < T: its first n rows, the others idle: e.g. bs 3 on T = 4),
                                     runs SGLang's attn_boundary.prepare, then one launch replaces self_attn +
                                     attn_boundary.finish + ffn_boundary.prepare (the stream gets R', MHCState the FFN's
-                                    h_post / h_res, the MLP x_ffn; PDL unless KDA_STATIC_PDL=0; a CUDA graph captures it);
+                                    h_post / h_res, the MLP x_ffn; PDL only if KDA_STATIC_PDL=1; a CUDA graph captures it);
                                     other layers and steps: the forward wrapped
   MHCState.__init__                 lets each decoder layer find its own
 check (KDA_STATIC_CHECK=1; eager runs): SGLang's path first (attention, all-reduce, post, pre) on the same states (put back
@@ -39,7 +39,7 @@ LAYERS = None if os.environ["KDA_STATIC_LAYERS"].strip() == "all" else \
 os.environ.setdefault("MIRAGE_STATIC_BUILD_CACHE",
                       os.environ.get("KDA_STATIC_BUILD_CACHE", os.path.join(ROOT, "build", "static_build_cache_kda")))
 OUT = os.environ.get("KDA_STATIC_OUT", os.path.join(ROOT, "build", "sgl_static_kda"))
-PDL = os.environ.get("KDA_STATIC_PDL", "1") != "0"
+PDL = os.environ.get("KDA_STATIC_PDL", "0") == "1"
 CHECK = os.environ.get("KDA_STATIC_CHECK", "0") == "1"
 PLAN = {1: os.environ.get("KDA_STATIC_PLAN1") or None,     # the layers' plan files by T (a plan file is of one T's graph)
         2: os.environ.get("KDA_STATIC_PLAN2") or None,

@@ -74,9 +74,8 @@ for _k in PLANS:
         PLANS[_k] = os.environ[f"MIRAGE_STATIC_PLAN_{_k.upper()}"]
 # the serving build: the kernel resets its own buffers
 SERVING = ["-DSTATIC_RESET_IN_KERNEL"]
-# MIRAGE_STATIC_PDL=1 (the default; 0: off): the kernels launch programmatically (PDL). The start of a kernel (its resets,
-# barrier, TMEM) then overlaps the end of the kernel before it.
-PDL = os.environ.get("MIRAGE_STATIC_PDL", "1") == "1"
+# Stateful kernels reset shared state at launch. Opt in only when earlier users of that state have completed.
+PDL = os.environ.get("MIRAGE_STATIC_PDL", "0") == "1"
 # MIRAGE_STATIC_ALLREDUCE_IN_KERNEL=1 (the default; 0: the engine's all-reduce and norms, module docstring): the kernels
 # are built for the TP group (for one GPU if the rank runs alone) and end their sublayer themselves: the all-reduce, the
 # residual add and the next norm (the norm needs the reduced sum, so it goes with the all-reduce)

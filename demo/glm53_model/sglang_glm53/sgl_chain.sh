@@ -5,8 +5,9 @@
 # period of the decode graph's replays (median) from the trace, plus the wall clock per output token and the greedy outputs.
 #   base         SGLang alone
 #   ours         the plugin (sglang_glm53): every layer's attention and FFN on the static megakernel, the all-reduce and the
-#                norm inside the kernels, PDL (the next kernel launches at residual_add)
+#                norm inside the kernels, PDL off by default
 #   ours_nopdl   ours without PDL (MIRAGE_STATIC_PDL=0)
+#   ours_pdl     opt in to PDL (MIRAGE_STATIC_PDL=1; requires safe state lifetimes)
 #   ours_engine  the plugin with MIRAGE_STATIC_ALLREDUCE_IN_KERNEL=0: SGLang's all-reduce and fused add + RMSNorm between
 #                the kernels
 # Results: OUT/<config>_p<len>.log (wall clock, outputs), OUT/<config>_p<len>.sqlite, OUT/table.txt.
@@ -44,6 +45,7 @@ for p in $LENS; do
       base) E=() ;;
       ours) E=("${PLUGIN[@]}") ;;
       ours_nopdl) E=("${PLUGIN[@]}" MIRAGE_STATIC_PDL=0) ;;
+      ours_pdl) E=("${PLUGIN[@]}" MIRAGE_STATIC_PDL=1) ;;
       ours_engine) E=("${PLUGIN[@]}" MIRAGE_STATIC_ALLREDUCE_IN_KERNEL=0) ;;
       *) echo "unknown configuration $cfg" >&2; exit 1 ;;
     esac

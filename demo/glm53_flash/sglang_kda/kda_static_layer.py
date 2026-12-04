@@ -148,7 +148,7 @@ class StaticKDA:
     """One chosen layer of this rank: the built static layer and its graph tensors."""
 
     def __init__(self, layer: int, model_path: str, rank: int, tp: int, conv: torch.Tensor, temporal: torch.Tensor,
-                 out_root: str, fused: dict, pdl: bool = True, plan=None, weights: dict = None, tokens: int = None):
+                 out_root: str, fused: dict, pdl: bool = False, plan=None, weights: dict = None, tokens: int = None):
         """fused (the module docstring): {"group": the TP process group, "hc_fn" [24, 4 H], "hc_base" [24], "hc_scale" [3]
         fp32 (the decoder layer's hc_ffn_*), "norm" [H] bf16 (post_attention_layernorm), "norm_eps", "rms_eps", "hc_eps",
         "iters"} (as StaticDSA's). plan: a plan or a plan file (None: plan_of). weights: another StaticKDA's tensors of
