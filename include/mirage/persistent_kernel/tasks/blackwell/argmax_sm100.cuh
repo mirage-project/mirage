@@ -27,8 +27,11 @@ __device__ __forceinline__ void warp_reduce_max_idx_sm100(T &val,
     float tmp = __shfl_down_sync(0xffffffff, (float)val, offset);
     T other_val = (T)tmp;
     long long other_idx = __shfl_down_sync(0xffffffff, idx, offset);
-    // Empty lanes must lose ties to real negative-infinity candidates.
-    if (other_val > val || (idx < 0 && other_idx >= 0)) {
+    // Empty lanes must lose ties to real negative-infinity candidates. Equal
+    // values go to the lower index, so the result does not depend on which
+    // lane or chunk held each candidate.
+    if (other_val > val || (idx < 0 && other_idx >= 0) ||
+        (other_val == val && other_idx >= 0 && other_idx < idx)) {
       val = other_val;
       idx = other_idx;
     }
