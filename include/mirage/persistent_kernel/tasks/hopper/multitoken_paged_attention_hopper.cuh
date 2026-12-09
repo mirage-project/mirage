@@ -16,6 +16,7 @@
 #pragma once
 #include "../common/copy_sm80.cuh"
 #include "../common/dmem_layout.cuh"
+#include "../common/kv_tiles.h"
 // #include "../element_binary.cuh"
 // #include "../element_unary.cuh"
 // #include "../mma.cuh"
@@ -42,15 +43,14 @@ template <typename T,
           int SEQ_LEN,
           int MAX_SEQ_LEN,
           int PAGE_SIZE,
+          int PAGE_STRIDE,
           int MAX_TOKENS = 8,
           bool PARTITION_KV = true,
           int NUM_KV_CHUNKS = 1,
           // Partial RoPE (GLM-4.6: 64 of 128 dims). Rotates dims
           // [0, ROTARY_DIM), passes the rest through; cos/sin tables are
           // [max_seq_len, ROTARY_DIM]. Default = full-dim NeoX RoPE.
-          int ROTARY_DIM = HEAD_DIM,
-          // Rows between consecutive pages. 0 = packed layout.
-          int PAGE_STRIDE_ROWS = 0>
+          int ROTARY_DIM = HEAD_DIM>
 __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
     void *paged_k_cache_ptr,
     void *paged_v_cache_ptr,
@@ -70,13 +70,11 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
     void *qkv_ptr,
     void *output_ptr,
     void *lse = nullptr,
-    int kv_idx = 0) {
-  // Stride between consecutive pages of K or V.
-  constexpr int PAGE_STRIDE =
-      PAGE_STRIDE_ROWS > 0 ? PAGE_STRIDE_ROWS : PAGE_SIZE;
+    int kv_idx = 0,
+    int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   constexpr int NUM_QO_PER_KV = NUM_QO_HEADS / NUM_KV_HEADS;
 
-  constexpr int KV_TILE_SIZE = 64;
+  constexpr int KV_TILE_SIZE = KV_TILE_HOPPER;
   constexpr int MAX_PAGES_PER_REQUEST =
       (MAX_SEQ_LEN + PAGE_SIZE - 1) / PAGE_SIZE;
   constexpr int THREADS_PER_WARPGROUP = 128;
@@ -106,7 +104,8 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
   int const num_tokens = last_token_pos - first_token_pos;
 
   int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-  int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
+  int const last_page_pos = kv_segment_end(
+      paged_kv_indptr_buffer_ptr, paged_kv_num_pages_buffer_ptr, request_id);
   int const num_pages = last_page_pos - first_page_pos;
   int const global_seq_len = (num_pages - 1) * PAGE_SIZE +
                              paged_kv_last_page_len_buffer_ptr[request_id];
@@ -123,6 +122,8 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
 
   // Load the paged KV indices into shared memory
   __shared__ __align__(16) int page_indices[MAX_PAGES_PER_REQUEST];
+  // 128-bit loads: slot regions start 16-byte aligned, and no sliding window
+  // moves the segment start on Hopper.
 #pragma unroll
   for (int i = threadIdx.x; i < num_pages * sizeof(int) / 16;
        i += NUM_THREADS) {
@@ -333,11 +334,12 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
         // int page_idx = page_indices[(dst_row + cp_finished_seq_len) /
         // PAGE_SIZE];
         int page_offset = (dst_row + kv_cache_offset) % PAGE_SIZE;
-        int src_row = page_idx_0 * PAGE_STRIDE + page_offset;
         load_smem(k_buffer_smem(dst_row, col),
-                  paged_k_cache_dmem(src_row, col));
+                  paged_k_cache_dmem.paged(
+                      page_idx_0, PAGE_STRIDE, page_offset, col));
         load_smem(v_buffer_smem(dst_row, col),
-                  paged_v_cache_dmem(src_row, col));
+                  paged_v_cache_dmem.paged(
+                      page_idx_0, PAGE_STRIDE, page_offset, col));
       } else {
         // load from QKV
         int src_row = dst_row + kv_cache_offset - (global_seq_len - num_tokens);
@@ -386,9 +388,12 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
             int page_offset =
                 (dst_row + (iter + 1) * KV_TILE_SIZE + kv_cache_offset) %
                 PAGE_SIZE;
-            int src_row = page_idx * PAGE_STRIDE + page_offset;
-            load_smem(k_smem(dst_row, col), paged_k_cache_dmem(src_row, col));
-            load_smem(v_smem(dst_row, col), paged_v_cache_dmem(src_row, col));
+            load_smem(k_smem(dst_row, col),
+                      paged_k_cache_dmem.paged(
+                          page_idx, PAGE_STRIDE, page_offset, col));
+            load_smem(v_smem(dst_row, col),
+                      paged_v_cache_dmem.paged(
+                          page_idx, PAGE_STRIDE, page_offset, col));
           } else {
             // load from QKV
             int src_row = dst_row + (iter + 1) * KV_TILE_SIZE +
@@ -580,9 +585,10 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
               (token_idx + first_kv_token_to_process + kv_cache_offset) %
               PAGE_SIZE;
           int src_row = (token_idx + first_kv_token_to_process) % KV_TILE_SIZE;
-          int dst_row = page_idx * PAGE_STRIDE + page_offset;
-          paged_k_cache_dmem.at(dst_row, col) = k_smem.at(src_row, col);
-          paged_v_cache_dmem.at(dst_row, col) = v_smem.at(src_row, col);
+          paged_k_cache_dmem.paged_at(page_idx, PAGE_STRIDE, page_offset, col) =
+              k_smem.at(src_row, col);
+          paged_v_cache_dmem.paged_at(page_idx, PAGE_STRIDE, page_offset, col) =
+              v_smem.at(src_row, col);
         }
       }
       // compute X = QK^T

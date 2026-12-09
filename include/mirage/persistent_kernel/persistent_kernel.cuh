@@ -58,7 +58,7 @@ using namespace mirage::runtime;
 // #define MPK_MAX_NUM_BATCHED_REQUESTS 16
 // #define MPK_MAX_NUM_BATCHED_TOKENS 64
 // #define MPK_MAX_NUM_PAGES 1024
-// #define MPK_PAGE_SIZE 64
+// #define MPK_NUM_KV_GROUPS 1
 
 // Caps attention's per-CTA buffer sizing by one request instead of the whole
 // batch. Default = MPK_MAX_NUM_BATCHED_TOKENS, i.e. unchanged behavior.
@@ -152,6 +152,12 @@ __device__ __forceinline__ TaskId compute_task_id(size_t iteration_num,
   return ((iteration_num << 32) | position_index);
 }
 
+// Modes whose prepare_next_batch owns the page tables use fixed per-slot
+// regions; elsewhere the caller fills a dense CSR table.
+#if defined(MODE_OFFLINE) || defined(MODE_ONLINE_PINNED)
+#define MPK_FIXED_SLOT_KV
+#endif
+
 __global__ void init_kernel(RuntimeConfig config) {
   // Sets up device printf before the worker launch (avoids sm90 hang).
   if (gridDim.x != 1) {
@@ -175,8 +181,22 @@ __global__ void init_kernel(RuntimeConfig config) {
     }
     for (int i = 0; i < MPK_MAX_NUM_BATCHED_REQUESTS + 1; i++) {
       config.qo_indptr_buffer[i] = 0;
+      // Each slot's segment starts empty at its own region.
       for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+#ifdef MPK_FIXED_SLOT_KV
+        config.paged_kv_indptr_buffer[g][i] =
+            i * config.kv_group_slot_capacity[g];
+#else
         config.paged_kv_indptr_buffer[g][i] = 0;
+#endif
+      }
+    }
+    for (int i = 0; i < MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
+      for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+        config.paged_kv_first_page_buffer[g][i] = 0;
+#ifdef MPK_FIXED_SLOT_KV
+        config.paged_kv_num_pages_buffer[g][i] = 0;
+#endif
       }
     }
     // Page manager
@@ -257,6 +277,14 @@ __global__ void prepare_kernel(RuntimeConfig config,
 #define MPK_KV_LOG(t, g, r, p)
 #endif
 
+#define MPK_REQUIRE_SLOT_CAPACITY(end_page, cap)                               \
+  do {                                                                         \
+    if ((end_page) > (cap)) {                                                  \
+      printf("[MPK] a request outgrew its page-table region\n");               \
+      __trap();                                                                \
+    }                                                                          \
+  } while (0)
+
 #define MPK_REQUIRE_FREE_PAGE(head, tail)                                      \
   do {                                                                         \
     if ((head) >= (tail)) {                                                    \
@@ -279,11 +307,164 @@ __device__ __forceinline__ int
   return first_live_token / block_size;
 }
 
+// First page a request keeps in group g once its queries start at `step`.
+__device__ __forceinline__ int window_first_page(RuntimeConfig const &config,
+                                                 int g,
+                                                 int step,
+                                                 int first_page,
+                                                 int num_pages) {
+#ifdef MPK_SPEC_DECODE
+  return first_page;
+#else
+  int first_live = first_live_page(
+      step, config.kv_group_window_sizes[g], config.kv_group_block_sizes[g]);
+  return min(max(first_live, first_page), first_page + num_pages);
+#endif
+}
+
+// Fixed-slot page tables: batch slot i of group g owns entries
+// [i * cap, (i + 1) * cap) of paged_kv_indices_buffer[g] and keeps absolute
+// page p at entry i * cap + p. Its live segment is
+// [indptr[i], indptr[i] + num_pages[i]), indptr[i] = i * cap + first_page.
+
+// Returns every live page of `slot` to the queue and empties the slot.
+__device__ __forceinline__ void
+    kv_slot_free_all(RuntimeConfig const &config, int slot, int &queue_tail) {
+  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+    int pos = config.paged_kv_indptr_buffer[g][slot];
+    int num_pg = config.paged_kv_num_pages_buffer[g][slot];
+    for (int j = 0; j < num_pg; j++) {
+      int page_id = config.paged_kv_indices_buffer[g][pos + j];
+      MPK_KV_LOG(2, g, slot, page_id);
+      config.page_queue[queue_tail % MPK_MAX_NUM_PAGES] = page_id;
+      queue_tail++;
+    }
+    config.paged_kv_num_pages_buffer[g][slot] = 0;
+  }
+}
+
+// Sliding window: returns the pages that left the window once the request's
+// next queries start at `new_step`, and advances the segment past them.
+__device__ __forceinline__ void kv_slot_drop_dead(RuntimeConfig const &config,
+                                                  int slot,
+                                                  int new_step,
+                                                  int &queue_tail) {
+  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+    int pos = config.paged_kv_indptr_buffer[g][slot];
+    int num_pg = config.paged_kv_num_pages_buffer[g][slot];
+    int first_page = config.paged_kv_first_page_buffer[g][slot];
+    int num_dead =
+        window_first_page(config, g, new_step, first_page, num_pg) - first_page;
+    if (num_dead <= 0) {
+      continue;
+    }
+    for (int j = 0; j < num_dead; j++) {
+      int page_id = config.paged_kv_indices_buffer[g][pos + j];
+      MPK_KV_LOG(2, g, slot, page_id);
+      config.page_queue[queue_tail % MPK_MAX_NUM_PAGES] = page_id;
+      queue_tail++;
+    }
+    config.paged_kv_indptr_buffer[g][slot] = pos + num_dead;
+    config.paged_kv_first_page_buffer[g][slot] = first_page + num_dead;
+    config.paged_kv_num_pages_buffer[g][slot] = num_pg - num_dead;
+  }
+}
+
+// Moves the pages of batch slot `from` into the empty slot `to`.
+__device__ __forceinline__ void
+    kv_slot_move(RuntimeConfig const &config, int from, int to) {
+  MPK_KV_LOG(4, -1, from, to);
+  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+    int cap = config.kv_group_slot_capacity[g];
+    int first_page = config.paged_kv_first_page_buffer[g][from];
+    int num_pg = config.paged_kv_num_pages_buffer[g][from];
+    int src = config.paged_kv_indptr_buffer[g][from];
+    int dst = to * cap + first_page;
+    for (int j = 0; j < num_pg; j++) {
+      config.paged_kv_indices_buffer[g][dst + j] =
+          config.paged_kv_indices_buffer[g][src + j];
+    }
+    config.paged_kv_indptr_buffer[g][to] = dst;
+    config.paged_kv_first_page_buffer[g][to] = first_page;
+    config.paged_kv_num_pages_buffer[g][to] = num_pg;
+    config.paged_kv_last_page_len_buffer[g][to] =
+        config.paged_kv_last_page_len_buffer[g][from];
+    config.paged_kv_num_pages_buffer[g][from] = 0;
+  }
+}
+
+// Starts an empty segment for a request admitted into `slot` at page 0.
+__device__ __forceinline__ void kv_slot_reset(RuntimeConfig const &config,
+                                              int slot) {
+  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+    config.paged_kv_indptr_buffer[g][slot] =
+        slot * config.kv_group_slot_capacity[g];
+    config.paged_kv_first_page_buffer[g][slot] = 0;
+    config.paged_kv_num_pages_buffer[g][slot] = 0;
+  }
+}
+
+// Grows `slot`'s segment in every group to cover its first `end_token`
+// tokens.
+__device__ __forceinline__ void kv_slot_grow(RuntimeConfig const &config,
+                                             int slot,
+                                             int end_token,
+                                             int &queue_head,
+                                             int queue_tail) {
+  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+    int bs = config.kv_group_block_sizes[g];
+    int cap = config.kv_group_slot_capacity[g];
+    int first_page = config.paged_kv_first_page_buffer[g][slot];
+    int num_pg = config.paged_kv_num_pages_buffer[g][slot];
+    int old_end_page = first_page + num_pg;
+    int end_page = (end_token + bs - 1) / bs;
+    MPK_REQUIRE_SLOT_CAPACITY(end_page, cap);
+    int base = slot * cap;
+    for (int p = old_end_page; p < end_page; p++) {
+      MPK_REQUIRE_FREE_PAGE(queue_head, queue_tail);
+      int page_id = config.page_queue[queue_head % MPK_MAX_NUM_PAGES];
+      MPK_KV_LOG(1, g, slot, page_id);
+      config.paged_kv_indices_buffer[g][base + p] = page_id;
+      queue_head++;
+    }
+    config.paged_kv_num_pages_buffer[g][slot] = end_page - first_page;
+    int lpl = end_token % bs;
+    config.paged_kv_last_page_len_buffer[g][slot] = (lpl == 0) ? bs : lpl;
+  }
+}
+
+// Moves the last live slot into each hole retired requests left, so live
+// slots are 0..n-1; returns n.
+__device__ __forceinline__ int kv_compact_slots(RuntimeConfig const &config,
+                                                int *rids) {
+  int last = MPK_MAX_NUM_BATCHED_REQUESTS - 1;
+  int i = 0;
+  for (; i <= last; i++) {
+    if (config.request_ids[i] != -1) {
+      continue;
+    }
+    while (last > i && config.request_ids[last] == -1) {
+      last--;
+    }
+    if (last <= i) {
+      break;
+    }
+    kv_slot_move(config, last, i);
+    config.request_ids[i] = config.request_ids[last];
+    config.request_ids[last] = -1;
+    if (rids != nullptr) {
+      rids[i] = rids[last];
+      rids[last] = -1;
+    }
+    last--;
+  }
+  return i;
+}
+
 #ifdef MODE_OFFLINE
 // TODO: parallelize this processing
 __device__ __forceinline__ bool
     prepare_next_batch(RuntimeConfig const &config) {
-  // Page indices snapshot in global memory (for in-place compaction)
   int page_queue_head = *config.page_queue_head;
   int page_queue_tail = *config.page_queue_tail;
   MPK_KV_LOG(3, -1, -1, -1); // iteration marker
@@ -340,128 +521,58 @@ __device__ __forceinline__ bool
       {
         // Request is done
         config.request_ids[i] = -1;
-        // Free pages for ALL groups from the shared page_queue
-        for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-          int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
-          int num_pg = config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
-          for (int j = 0; j < num_pg; j++) {
-            int page_id = config.paged_kv_indices_buffer[g][kv_indptr_g + j];
-            // -1 marks a slot recycled mid-request; the id is already back
-            // in the queue.
-            if (page_id < 0) {
-              continue;
-            }
-            MPK_KV_LOG(2, g, i, page_id);
-            config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] = page_id;
-            page_queue_tail++;
-          }
-        }
+        kv_slot_free_all(config, i, page_queue_tail);
+      } else {
+        // Sliding window: free pages that left the window.
+        kv_slot_drop_dead(config, i, step + step_advance, page_queue_tail);
       }
     }
   }
 
-  // Step 2: snapshot kv_indices per group into global memory buffers (needed
-  // for in-place compaction where destination may overlap source)
-  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-    int snap_count =
-        config.paged_kv_indptr_buffer[g][MPK_MAX_NUM_BATCHED_REQUESTS];
-    for (int i = 0; i < snap_count; i++) {
-      config.paged_kv_indices_snapshot[g][i] =
-          config.paged_kv_indices_buffer[g][i];
-    }
-  }
+  // Step 2: refill the holes retirements left, so live slots are dense.
+  int num_live = kv_compact_slots(config, nullptr);
 
   // Step 3: prepare next batch
   int num_reqs = 0, num_tokens = 0;
-  int num_pages_g[MPK_NUM_KV_GROUPS];
-  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-    num_pages_g[g] = 0;
-  }
-  for (int i = 0; i < MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
+  for (int i = 0; i < num_live; i++) {
     int16_t request_id = config.request_ids[i];
-    if (request_id != -1) {
-      if (num_reqs != i) {
-        // An earlier slot's request finished, so this one moves down: every
-        // per-request buffer is rewritten at `num_reqs` and still read at `i`.
-        MPK_KV_LOG(4, -1, i, num_reqs);
-      }
-      config.request_ids[num_reqs] = request_id;
-      config.qo_indptr_buffer[num_reqs] = num_tokens;
-      int step = config.step[request_id];
-      int num_new_tokens = config.prompt_length[request_id] - step;
-      if (num_new_tokens > 0) {
-        // Prefill requests
-        num_new_tokens = min(num_new_tokens, MPK_TOKEN_ROOM(num_tokens));
-      } else {
-        // Decode requests
+    config.qo_indptr_buffer[num_reqs] = num_tokens;
+    int step = config.step[request_id];
+    int num_new_tokens = config.prompt_length[request_id] - step;
+    if (num_new_tokens > 0) {
+      // Prefill requests
+      num_new_tokens = min(num_new_tokens, MPK_TOKEN_ROOM(num_tokens));
+    } else {
+      // Decode requests
 #ifdef MPK_SPEC_DECODE
-        // Eagle3 / spec-decode: feed K+1 candidate tokens (1 bonus + K drafts)
-        // per decode iter. mbt is compile-time set to K+1.
-        num_new_tokens = MPK_TOKEN_ROOM(num_tokens);
+      // Eagle3 / spec-decode: feed K+1 candidate tokens (1 bonus + K drafts)
+      // per decode iter. mbt is compile-time set to K+1.
+      num_new_tokens = MPK_TOKEN_ROOM(num_tokens);
 #else
-        num_new_tokens = min(1, MPK_TOKEN_ROOM(num_tokens));
+      num_new_tokens = min(1, MPK_TOKEN_ROOM(num_tokens));
 #endif
-      }
-      // Move tokens to input_tokens
-      for (int j = 0; j < num_new_tokens; j++) {
-        config.input_tokens[num_tokens + j] =
-            config.tokens[request_id * MPK_MAX_SEQ_LENGTH + step + j];
-      }
-      // Per-group page management
-      for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-        int bs = config.kv_group_block_sizes[g];
-        int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
-        int num_old_pages_g =
-            config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
-        config.paged_kv_indptr_buffer[g][num_reqs] = num_pages_g[g];
-        int num_new_pages_g = (step + num_new_tokens + bs - 1) / bs;
-        {
-          int _lpl = (step + num_new_tokens) % bs;
-          config.paged_kv_last_page_len_buffer[g][num_reqs] =
-              (_lpl == 0) ? bs : _lpl;
-        }
-        for (int j = 0; j < num_old_pages_g; j++) {
-          config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
-              config.paged_kv_indices_snapshot[g][kv_indptr_g + j];
-        }
-        for (int j = num_old_pages_g; j < num_new_pages_g; j++) {
-          MPK_REQUIRE_FREE_PAGE(page_queue_head, page_queue_tail);
-          MPK_KV_LOG(1,
-                     g,
-                     num_reqs,
-                     config.page_queue[page_queue_head % MPK_MAX_NUM_PAGES]);
-          config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
-              config.page_queue[page_queue_head % MPK_MAX_NUM_PAGES];
-          page_queue_head++;
-        }
-#ifndef MPK_SPEC_DECODE
-        // Sliding window: return the pages this request can no longer read.
-        // The page-table span is kept and the slot poisoned with -1.
-        {
-          int first_live =
-              first_live_page(step, config.kv_group_window_sizes[g], bs);
-          for (int j = 0; j < first_live && j < num_new_pages_g; j++) {
-            int page_id = config.paged_kv_indices_buffer[g][num_pages_g[g] + j];
-            if (page_id < 0) {
-              continue; // already recycled on an earlier step
-            }
-            MPK_KV_LOG(2, g, num_reqs, page_id);
-            config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] = page_id;
-            page_queue_tail++;
-            config.paged_kv_indices_buffer[g][num_pages_g[g] + j] = -1;
-          }
-        }
-#endif
-        num_pages_g[g] += num_new_pages_g;
-      }
-      num_tokens += num_new_tokens;
-      num_reqs++;
     }
+    // Move tokens to input_tokens
+    for (int j = 0; j < num_new_tokens; j++) {
+      config.input_tokens[num_tokens + j] =
+          config.tokens[request_id * MPK_MAX_SEQ_LENGTH + step + j];
+    }
+    // Per-group pages: only the ones the new tokens need are written.
+    kv_slot_grow(config,
+                 num_reqs,
+                 step + num_new_tokens,
+                 page_queue_head,
+                 page_queue_tail);
+    num_tokens += num_new_tokens;
+    num_reqs++;
   }
 
-  // Add new prefill requests until we reach capacity
+  // Add new prefill requests while every admitted request can reach
+  // max_seq_length.
   while (num_reqs < MPK_MAX_NUM_BATCHED_REQUESTS &&
-         num_tokens < MPK_MAX_NUM_BATCHED_TOKENS) {
+         num_tokens < MPK_MAX_NUM_BATCHED_TOKENS &&
+         (num_reqs + 1) * config.kv_worst_case_pages_per_request <=
+             MPK_MAX_NUM_PAGES) {
     int next_request_id = *config.next_request_id;
     if (next_request_id >= config.total_num_requests) {
       break;
@@ -476,29 +587,10 @@ __device__ __forceinline__ bool
       config.input_tokens[num_tokens + j] =
           config.tokens[next_request_id * MPK_MAX_SEQ_LENGTH + j];
     }
-    // Per-group page allocation for new prefill request
-    for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-      int bs = config.kv_group_block_sizes[g];
-      config.paged_kv_indptr_buffer[g][num_reqs] = num_pages_g[g];
-      int num_new_pages_g = (num_new_tokens + bs - 1) / bs;
-      {
-        int _lpl = num_new_tokens % bs;
-        config.paged_kv_last_page_len_buffer[g][num_reqs] =
-            (_lpl == 0) ? bs : _lpl;
-      }
-      // A new request starts at pos 0, nothing has left a window yet.
-      for (int j = 0; j < num_new_pages_g; j++) {
-        MPK_REQUIRE_FREE_PAGE(page_queue_head, page_queue_tail);
-        MPK_KV_LOG(1,
-                   g,
-                   num_reqs,
-                   config.page_queue[page_queue_head % MPK_MAX_NUM_PAGES]);
-        config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
-            config.page_queue[page_queue_head % MPK_MAX_NUM_PAGES];
-        page_queue_head++;
-      }
-      num_pages_g[g] += num_new_pages_g;
-    }
+    // A new request starts at pos 0, nothing has left a window yet.
+    kv_slot_reset(config, num_reqs);
+    kv_slot_grow(
+        config, num_reqs, num_new_tokens, page_queue_head, page_queue_tail);
     num_tokens += num_new_tokens;
     num_reqs++;
     *config.next_request_id = next_request_id + 1;
@@ -507,24 +599,17 @@ __device__ __forceinline__ bool
   // Step 4: Update all unused request slots
   for (int i = num_reqs; i < MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
     config.request_ids[i] = -1;
+    for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+      config.paged_kv_num_pages_buffer[g][i] = 0;
+    }
   }
   for (int i = num_reqs; i <= MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
     config.qo_indptr_buffer[i] = num_tokens;
-    for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-      config.paged_kv_indptr_buffer[g][i] = num_pages_g[g];
-    }
   }
 
   // Step 5: update page head tail
   *config.page_queue_head = page_queue_head;
   *config.page_queue_tail = page_queue_tail;
-
-  // printf("Next batch: steps[%d %d %d %d] num_active_tokens(%d)\n",
-  //        config.step[0],
-  //        config.step[1],
-  //        config.step[2],
-  //        config.step[3],
-  //        config.qo_indptr_buffer[MPK_MAX_NUM_BATCHED_REQUESTS]);
 
   if (num_tokens == 0) {
     return false;
@@ -580,15 +665,6 @@ __device__ __forceinline__ bool
 // Lock-free power-of-2 rings: index = cursor & (MPK_PINNED_RING_CAPACITY - 1).
 __device__ __forceinline__ bool
     prepare_next_batch(RuntimeConfig const &config) {
-  // This scheduler stages the page table in STATIC shared memory, capped at
-  // 48 KB per block, so groups x pages x 4 B is a hard ceiling on the pool.
-  static_assert(
-      MPK_NUM_KV_GROUPS * (long)MPK_MAX_NUM_PAGES * sizeof(int) <= 40 * 1024,
-      "online_pinned scheduler: MPK_NUM_KV_GROUPS x "
-      "MPK_MAX_NUM_PAGES exceeds its static shared-memory budget. "
-      "Lower the KV budget, raise the page size (fewer, larger pages), "
-      "or use the offline scheduler.");
-  __shared__ int smem_kv_indices[MPK_NUM_KV_GROUPS][MPK_MAX_NUM_PAGES];
   int page_queue_head = *config.page_queue_head;
   int page_queue_tail = *config.page_queue_tail;
   int gpu_req_head = *config.gpu_req_head;
@@ -665,42 +741,20 @@ __device__ __forceinline__ bool
       config.request_rids[i] = -1;
 
       // Free pages back to the page queue (all groups share the same queue).
-      for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-        int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
-        int num_pg = config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
-        for (int j = 0; j < num_pg; j++) {
-          config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] =
-              config.paged_kv_indices_buffer[g][kv_indptr_g + j];
-          page_queue_tail++;
-        }
-      }
+      kv_slot_free_all(config, i, page_queue_tail);
+    } else {
+      // Sliding window: free pages that left the window.
+      kv_slot_drop_dead(config, i, step + num_tokens, page_queue_tail);
     }
   }
 
-  // ── Step 2: snapshot current kv_indices per group to shared memory ─────────
-  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-    int snap_count =
-        config.paged_kv_indptr_buffer[g][MPK_MAX_NUM_BATCHED_REQUESTS];
-    for (int i = 0; i < snap_count; i++) {
-      smem_kv_indices[g][i] = config.paged_kv_indices_buffer[g][i];
-    }
-  }
+  // ── Step 2: refill the holes retirements left, so live slots are dense ───
+  int num_live = kv_compact_slots(config, config.request_rids);
 
-  // ── Step 3: compact active requests ────────────────────────────────────────
+  // ── Step 3: schedule the running requests ─────────────────────────────────
   int num_reqs = 0, num_tokens = 0;
-  int num_pages_g[MPK_NUM_KV_GROUPS];
-  for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-    num_pages_g[g] = 0;
-  }
-
-  for (int i = 0; i < MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
+  for (int i = 0; i < num_live; i++) {
     int16_t row = config.request_ids[i];
-    if (row == -1) {
-      continue;
-    }
-
-    config.request_ids[num_reqs] = row;
-    config.request_rids[num_reqs] = config.request_rids[i];
     config.qo_indptr_buffer[num_reqs] = num_tokens;
 
     int step = config.step[row];
@@ -717,28 +771,11 @@ __device__ __forceinline__ bool
           config.tokens[row * MPK_MAX_SEQ_LENGTH + step + j];
     }
 
-    for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-      int bs = config.kv_group_block_sizes[g];
-      int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
-      int num_old_pages_g =
-          config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
-      config.paged_kv_indptr_buffer[g][num_reqs] = num_pages_g[g];
-      int num_new_pages_g = (step + num_new_tokens + bs - 1) / bs;
-      config.paged_kv_last_page_len_buffer[g][num_reqs] =
-          (step + num_new_tokens) % bs;
-      for (int j = 0; j < num_old_pages_g; j++) {
-        config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
-            smem_kv_indices[g][kv_indptr_g + j];
-      }
-      // NOTE: the online path does not recycle sliding-window pages yet
-      for (int j = num_old_pages_g; j < num_new_pages_g; j++) {
-        MPK_REQUIRE_FREE_PAGE(page_queue_head, page_queue_tail);
-        config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
-            config.page_queue[page_queue_head % MPK_MAX_NUM_PAGES];
-        page_queue_head++;
-      }
-      num_pages_g[g] += num_new_pages_g;
-    }
+    kv_slot_grow(config,
+                 num_reqs,
+                 step + num_new_tokens,
+                 page_queue_head,
+                 page_queue_tail);
 
     num_tokens += num_new_tokens;
     num_reqs++;
@@ -747,8 +784,11 @@ __device__ __forceinline__ bool
   // ── Step 4: drain request ring → directly admit to running batch ──────────
   // Each ring slot has its own independent inbox; entries that cannot be
   // admitted yet stay in the ring (ready=1) and will be retried next iteration.
+  // Admit only while every request can reach max_seq_length.
   while (num_reqs < MPK_MAX_NUM_BATCHED_REQUESTS &&
-         num_tokens < MPK_MAX_NUM_BATCHED_TOKENS && free_row_top > 0) {
+         num_tokens < MPK_MAX_NUM_BATCHED_TOKENS && free_row_top > 0 &&
+         (num_reqs + 1) * config.kv_worst_case_pages_per_request <=
+             MPK_MAX_NUM_PAGES) {
     int req_slot = gpu_req_head & ring_mask;
     int32_t rdy = ld_acquire_sys_i32(&config.pinned_req_ready[req_slot]);
     if (rdy == 0) {
@@ -791,35 +831,31 @@ __device__ __forceinline__ bool
           config.tokens[row * MPK_MAX_SEQ_LENGTH + initial_step + j];
     }
 
-    for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-      int bs = config.kv_group_block_sizes[g];
-      config.paged_kv_indptr_buffer[g][num_reqs] = num_pages_g[g];
-      int num_new_pages_g = (initial_step + num_new_tokens + bs - 1) / bs;
-      config.paged_kv_last_page_len_buffer[g][num_reqs] =
-          (initial_step + num_new_tokens) % bs;
-      for (int j = 0; j < num_new_pages_g; j++) {
-        MPK_REQUIRE_FREE_PAGE(page_queue_head, page_queue_tail);
-        config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
-            config.page_queue[page_queue_head % MPK_MAX_NUM_PAGES];
-        page_queue_head++;
-      }
-      num_pages_g[g] += num_new_pages_g;
-    }
+    kv_slot_reset(config, num_reqs);
+    kv_slot_grow(config,
+                 num_reqs,
+                 initial_step + num_new_tokens,
+                 page_queue_head,
+                 page_queue_tail);
 
     num_tokens += num_new_tokens;
     num_reqs++;
+  }
+
+  if (num_tokens > 0) {
+    MPK_KV_LOG(3, -1, -1, -1);
   }
 
   // ── Step 5: clear unused slots ─────────────────────────────────────────────
   for (int i = num_reqs; i < MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
     config.request_ids[i] = -1;
     config.request_rids[i] = -1;
+    for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+      config.paged_kv_num_pages_buffer[g][i] = 0;
+    }
   }
   for (int i = num_reqs; i <= MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
     config.qo_indptr_buffer[i] = num_tokens;
-    for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-      config.paged_kv_indptr_buffer[g][i] = num_pages_g[g];
-    }
   }
 
   // ── Step 6: update cursors and spin-wait / shutdown ────────────────────────
@@ -1587,23 +1623,23 @@ static std::map<std::string, void *> global_model_tensors;
 // meta_tensors[4]: new_tokens_nums
 // meta_tensors[5]: prompt_length
 // meta_tensors[6]: qo_indptr_buffer
-// meta_tensors[7]: paged_kv_indptr_buffer
-// meta_tensors[8]: paged_kv_indices_buffer
-// meta_tensors[9]: paged_kv_last_page_len_buffer
-// meta_tensors[10]: paged_kv_indices_snapshot
-// MODE_ONLINE_PINNED only (indices 11..22):
-// meta_tensors[11]: pinned_req_ready
-// meta_tensors[12]: pinned_req_request_id
-// meta_tensors[13]: pinned_req_prompt_len
-// meta_tensors[14]: pinned_req_initial_step
-// meta_tensors[15]: pinned_comp_ready
-// meta_tensors[16]: pinned_comp_request_id
-// meta_tensors[17]: pinned_comp_buffer_row
-// meta_tensors[18]: pinned_comp_final_step
-// meta_tensors[19]: pinned_shutdown
-// meta_tensors[20]: pinned_step
-// meta_tensors[21]: pinned_inbox_tokens
-// meta_tensors[22]: pinned_rid_at_row
+// meta_tensors[7 + 5g .. 11 + 5g]: group g's paged_kv_indptr_buffer,
+//   paged_kv_indices_buffer, paged_kv_last_page_len_buffer,
+//   paged_kv_num_pages_buffer, paged_kv_first_page_buffer
+// MODE_ONLINE_PINNED only, from p = 7 + 5 * MPK_NUM_KV_GROUPS:
+// meta_tensors[p + 0]: pinned_req_ready
+// meta_tensors[p + 1]: pinned_req_request_id
+// meta_tensors[p + 2]: pinned_req_prompt_len
+// meta_tensors[p + 3]: pinned_req_initial_step
+// meta_tensors[p + 4]: pinned_comp_ready
+// meta_tensors[p + 5]: pinned_comp_request_id
+// meta_tensors[p + 6]: pinned_comp_buffer_row
+// meta_tensors[p + 7]: pinned_comp_final_step
+// meta_tensors[p + 8]: pinned_shutdown
+// meta_tensors[p + 9]: pinned_step
+// meta_tensors[p + 10]: pinned_inbox_tokens
+// meta_tensors[p + 11]: pinned_rid_at_row
+// last, with MPK_KV_EVENT_LOG: kv_event_log
 
 extern "C" void init_request_resources() {
   init_kernel<<<dim3(1, 1, 1), dim3(INIT_NUM_THREADS, 1, 1)>>>(
@@ -1625,7 +1661,9 @@ extern "C" void
                            std::vector<std::string> model_tensor_names,
                            std::vector<void *> model_tensor_ptrs,
                            std::vector<int> kv_group_block_sizes,
-                           std::vector<int> kv_group_window_sizes) {
+                           std::vector<int> kv_group_window_sizes,
+                           std::vector<int> kv_group_slot_capacities,
+                           int kv_worst_case_pages_per_request) {
   assert(num_local_schedulers > 0 &&
          num_local_schedulers % SCHEDULERS_PER_BLOCK == 0);
 
@@ -1635,12 +1673,7 @@ extern "C" void
   for (size_t i = 0; i < model_tensor_names.size(); i++) {
     global_model_tensors[model_tensor_names[i]] = model_tensor_ptrs[i];
   }
-  // meta_tensors[0..6] are always required.
-  // meta_tensors[7 .. 7+MPK_NUM_KV_GROUPS*4-1]: per-group KV buffers,
-  //   interleaved as [indptr, indices, last_page_len, snapshot] × G groups.
-  // meta_tensors[7+G*4 .. +11]: pinned ring pointers (MODE_ONLINE_PINNED only,
-  //   passed as CPU-side void* from Python's pinned tensors)
-  size_t expected_num_meta = 7 + MPK_NUM_KV_GROUPS * 4;
+  size_t expected_num_meta = 7 + MPK_NUM_KV_GROUPS * 5;
 #if defined(MODE_ONLINE_PINNED)
   expected_num_meta += 12;
 #endif
@@ -1660,24 +1693,33 @@ extern "C" void
   // Per-group logical block sizes (tokens per page)
   assert(kv_group_block_sizes.size() == (size_t)MPK_NUM_KV_GROUPS);
   assert(kv_group_window_sizes.size() == (size_t)MPK_NUM_KV_GROUPS);
+  assert(kv_group_slot_capacities.size() == (size_t)MPK_NUM_KV_GROUPS);
   for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-    int base = 7 + g * 4;
+    int base = 7 + g * 5;
     global_runtime_config.paged_kv_indptr_buffer[g] =
         static_cast<int *>(meta_tensors[base + 0]);
     global_runtime_config.paged_kv_indices_buffer[g] =
         static_cast<int *>(meta_tensors[base + 1]);
     global_runtime_config.paged_kv_last_page_len_buffer[g] =
         static_cast<int *>(meta_tensors[base + 2]);
-    global_runtime_config.paged_kv_indices_snapshot[g] =
+#ifdef MPK_FIXED_SLOT_KV
+    global_runtime_config.paged_kv_num_pages_buffer[g] =
         static_cast<int *>(meta_tensors[base + 3]);
+#else
+    global_runtime_config.paged_kv_num_pages_buffer[g] = nullptr;
+#endif
+    global_runtime_config.paged_kv_first_page_buffer[g] =
+        static_cast<int *>(meta_tensors[base + 4]);
     global_runtime_config.kv_group_block_sizes[g] = kv_group_block_sizes[g];
     global_runtime_config.kv_group_window_sizes[g] = kv_group_window_sizes[g];
+    global_runtime_config.kv_group_slot_capacity[g] =
+        kv_group_slot_capacities[g];
   }
+  global_runtime_config.kv_worst_case_pages_per_request =
+      kv_worst_case_pages_per_request;
 #if defined(MODE_ONLINE_PINNED)
   {
-    // Group buffers occupy [7, 7 + 4*MPK_NUM_KV_GROUPS); the pinned-ring
-    // buffers start right after, so their base floats with the group count.
-    int pbase = 7 + MPK_NUM_KV_GROUPS * 4;
+    int pbase = 7 + MPK_NUM_KV_GROUPS * 5;
     global_runtime_config.pinned_req_ready =
         static_cast<int32_t volatile *>(meta_tensors[pbase + 0]);
     global_runtime_config.pinned_req_request_id =

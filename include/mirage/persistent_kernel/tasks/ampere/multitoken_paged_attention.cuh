@@ -25,9 +25,8 @@ template <typename T,
           int HEAD_DIM,
           int MAX_SEQ_LEN,
           int PAGE_SIZE,
-          int MAX_TOKENS = 8,
-          // Rows between consecutive pages. 0 = packed layout.
-          int PAGE_STRIDE_ROWS = 0>
+          int PAGE_STRIDE,
+          int MAX_TOKENS = 8>
 __device__ __forceinline__ void multitoken_paged_attention_task_impl(
     void const *qkv_ptr,
     void *paged_k_cache_ptr,
@@ -45,7 +44,8 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl(
     void const *cos_ptr,
     void const *sin_ptr,
     float q_eps,
-    float k_eps) {
+    float k_eps,
+    int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   if constexpr ((MAX_TOKENS * NUM_QO_HEADS) <= 16) {
     multitoken_paged_attention_task_impl_4_16<T,
                                               NUM_QO_HEADS,
@@ -56,8 +56,8 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl(
                                               HEAD_DIM,
                                               MAX_SEQ_LEN,
                                               PAGE_SIZE,
-                                              MAX_TOKENS,
-                                              PAGE_STRIDE_ROWS>(
+                                              PAGE_STRIDE,
+                                              MAX_TOKENS>(
         qkv_ptr,
         paged_k_cache_ptr,
         paged_v_cache_ptr,
@@ -74,7 +74,8 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl(
         cos_ptr,
         sin_ptr,
         q_eps,
-        k_eps);
+        k_eps,
+        paged_kv_num_pages_buffer_ptr);
   } else if ((MAX_TOKENS * NUM_QO_HEADS) <= 64) {
     multitoken_paged_attention_task_impl_32_64<T,
                                                NUM_QO_HEADS,
@@ -85,8 +86,8 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl(
                                                HEAD_DIM,
                                                MAX_SEQ_LEN,
                                                PAGE_SIZE,
-                                               MAX_TOKENS,
-                                               PAGE_STRIDE_ROWS>(
+                                               PAGE_STRIDE,
+                                               MAX_TOKENS>(
         qkv_ptr,
         paged_k_cache_ptr,
         paged_v_cache_ptr,
@@ -103,7 +104,8 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl(
         cos_ptr,
         sin_ptr,
         q_eps,
-        k_eps);
+        k_eps,
+        paged_kv_num_pages_buffer_ptr);
   }
 }
 } // namespace kernel

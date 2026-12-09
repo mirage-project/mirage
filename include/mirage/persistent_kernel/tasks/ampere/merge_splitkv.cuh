@@ -17,6 +17,8 @@
 // cache，
 // it taks the output of multitoken_paged_attention_task_impl_32_64_split_kv and
 // the log exp sum as input,
+#include "tasks/common/kv_tiles.h"
+
 namespace kernel {
 
 template <typename T,
@@ -37,7 +39,8 @@ __device__ __forceinline__ void
                   int const *paged_kv_last_page_len_buffer_ptr,
                   int16_t request_id,
                   void *output,
-                  int merge_task_offset) {
+                  int merge_task_offset,
+                  int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   if (threadIdx.x >= 128) {
     return;
   }
@@ -47,7 +50,8 @@ __device__ __forceinline__ void
   // constexpr int GLOBAL_ITERS_M = (NUM_QO_HEADS_PER_KV + 64 - 1) / 64;
 
   int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-  int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
+  int const last_page_pos = kv_segment_end(
+      paged_kv_indptr_buffer_ptr, paged_kv_num_pages_buffer_ptr, request_id);
   int const num_pages = last_page_pos - first_page_pos;
   int seq_len = (num_pages - 1) * PAGE_SIZE +
                 paged_kv_last_page_len_buffer_ptr[request_id];

@@ -27,11 +27,10 @@ template <typename T,
           int SEQ_LEN,
           int MAX_SEQ_LEN,
           int PAGE_SIZE,
+          int PAGE_STRIDE,
           int MAX_TOKENS = 8,
           bool PARTITION_KV = true,
-          int NUM_KV_CHUNKS = 1,
-          // Rows between consecutive pages. 0 = packed layout.
-          int PAGE_STRIDE_ROWS = 0>
+          int NUM_KV_CHUNKS = 1>
 __device__ __forceinline__ void multitoken_paged_attention_split_kv_task_impl(
     void const *qkv_ptr,
     void *paged_k_cache_ptr,
@@ -51,7 +50,8 @@ __device__ __forceinline__ void multitoken_paged_attention_split_kv_task_impl(
     float q_eps,
     float k_eps,
     void *lse,
-    int kv_idx) {
+    int kv_idx,
+    int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   if constexpr ((MAX_TOKENS * NUM_QO_HEADS) <= 16) {
     multitoken_paged_attention_task_impl_4_16_split_kv<T,
                                                        NUM_QO_HEADS,
@@ -67,7 +67,7 @@ __device__ __forceinline__ void multitoken_paged_attention_split_kv_task_impl(
                                                        MAX_TOKENS,
                                                        PARTITION_KV,
                                                        NUM_KV_CHUNKS,
-                                                       PAGE_STRIDE_ROWS>(
+                                                       PAGE_STRIDE>(
         qkv_ptr,
         paged_k_cache_ptr,
         paged_v_cache_ptr,
@@ -86,7 +86,8 @@ __device__ __forceinline__ void multitoken_paged_attention_split_kv_task_impl(
         q_eps,
         k_eps,
         lse,
-        kv_idx);
+        kv_idx,
+        paged_kv_num_pages_buffer_ptr);
   } else {
     multitoken_paged_attention_task_impl_32_64_split_kv<T,
                                                         NUM_QO_HEADS,
@@ -102,7 +103,7 @@ __device__ __forceinline__ void multitoken_paged_attention_split_kv_task_impl(
                                                         MAX_TOKENS,
                                                         PARTITION_KV,
                                                         NUM_KV_CHUNKS,
-                                                        PAGE_STRIDE_ROWS>(
+                                                        PAGE_STRIDE>(
         qkv_ptr,
         paged_k_cache_ptr,
         paged_v_cache_ptr,
@@ -121,7 +122,8 @@ __device__ __forceinline__ void multitoken_paged_attention_split_kv_task_impl(
         q_eps,
         k_eps,
         lse,
-        kv_idx);
+        kv_idx,
+        paged_kv_num_pages_buffer_ptr);
   }
 }
 } // namespace kernel

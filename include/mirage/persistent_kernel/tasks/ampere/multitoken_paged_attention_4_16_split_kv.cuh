@@ -22,6 +22,7 @@
 #include "rotary_embedding.cuh"
 #include "smem_layout.cuh"
 #include "tasks/common/common_header.cuh"
+#include "tasks/common/kv_tiles.h"
 
 #include "tasks/hopper/utils.cuh"
 
@@ -44,11 +45,10 @@ template <typename T,
           int SEQ_LEN,
           int MAX_SEQ_LEN,
           int PAGE_SIZE,
+          int PAGE_STRIDE,
           int MAX_TOKENS = 1,
           bool PARTITION_KV = true,
-          int NUM_KV_CHUNKS = 1,
-          // Rows between consecutive pages. 0 = packed layout.
-          int PAGE_STRIDE_ROWS = 0>
+          int NUM_KV_CHUNKS = 1>
 __device__ __forceinline__ void
     multitoken_paged_attention_task_impl_4_16_split_kv(
         void const *qkv_ptr,
@@ -69,13 +69,11 @@ __device__ __forceinline__ void
         float q_eps,
         float k_eps,
         void *lse,
-        int kv_idx) {
+        int kv_idx,
+        int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   if (threadIdx.x >= 128) {
     return;
   }
-  // Stride between consecutive pages of K or V.
-  constexpr int PAGE_STRIDE =
-      PAGE_STRIDE_ROWS > 0 ? PAGE_STRIDE_ROWS : PAGE_SIZE;
   constexpr int NUM_QO_PER_KV = NUM_QO_HEADS / NUM_KV_HEADS;
 
   // NOTE(Jinchen): The input is a packed QKV tensor, which may contain
@@ -86,7 +84,7 @@ __device__ __forceinline__ void
   // [max_num_pages, page_size, num_kv_heads, head_dim]
 
   constexpr int CP_CHUNK_SIZE = 16 / sizeof(T);
-  constexpr int KV_TILE_SIZE = 64;
+  constexpr int KV_TILE_SIZE = KV_TILE_AMPERE_4_16;
   constexpr int MAX_PAGES_PER_REQUEST =
       (MAX_SEQ_LEN + PAGE_SIZE - 1) / PAGE_SIZE;
 
@@ -119,7 +117,8 @@ __device__ __forceinline__ void
   // before the request is processed, while the real data is copied into the
   // corresponding pages after that
   int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-  int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
+  int const last_page_pos = kv_segment_end(
+      paged_kv_indptr_buffer_ptr, paged_kv_num_pages_buffer_ptr, request_id);
   int const num_pages = last_page_pos - first_page_pos;
   int seq_len = (num_pages - 1) * PAGE_SIZE +
                 paged_kv_last_page_len_buffer_ptr[request_id];
@@ -303,9 +302,12 @@ __device__ __forceinline__ void
       // PAGE_SIZE];
       int page_offset =
           (dst_row + cp_finished_seq_len + kv_cache_offset) % PAGE_SIZE;
-      int src_row = page_idx_0 * PAGE_STRIDE + page_offset;
-      load_smem(k_buffer_smem(dst_row, col), paged_k_cache_dmem(src_row, col));
-      load_smem(v_buffer_smem(dst_row, col), paged_v_cache_dmem(src_row, col));
+      load_smem(
+          k_buffer_smem(dst_row, col),
+          paged_k_cache_dmem.paged(page_idx_0, PAGE_STRIDE, page_offset, col));
+      load_smem(
+          v_buffer_smem(dst_row, col),
+          paged_v_cache_dmem.paged(page_idx_0, PAGE_STRIDE, page_offset, col));
     } else {
       // load from QKV
       int src_row = dst_row + cp_finished_seq_len - (seq_len - num_tokens);
@@ -359,9 +361,12 @@ __device__ __forceinline__ void
           //    page_indices[(dst_row + cp_finished_seq_len) / PAGE_SIZE];
           int page_offset =
               (dst_row + cp_finished_seq_len + kv_cache_offset) % PAGE_SIZE;
-          int src_row = page_idx * PAGE_STRIDE + page_offset;
-          load_smem(k_smem(dst_row, col), paged_k_cache_dmem(src_row, col));
-          load_smem(v_smem(dst_row, col), paged_v_cache_dmem(src_row, col));
+          load_smem(k_smem(dst_row, col),
+                    paged_k_cache_dmem.paged(
+                        page_idx, PAGE_STRIDE, page_offset, col));
+          load_smem(v_smem(dst_row, col),
+                    paged_v_cache_dmem.paged(
+                        page_idx, PAGE_STRIDE, page_offset, col));
         } else {
           // load from QKV
           int src_row = dst_row + cp_finished_seq_len - (seq_len - num_tokens);
@@ -499,9 +504,10 @@ __device__ __forceinline__ void
             (token_idx + first_kv_token_to_process + kv_cache_offset) %
             PAGE_SIZE;
         int src_row = (token_idx + first_kv_token_to_process) % KV_TILE_SIZE;
-        int dst_row = page_idx * PAGE_STRIDE + page_offset;
-        paged_k_cache_dmem.at(dst_row, col) = k_smem.at(src_row, col);
-        paged_v_cache_dmem.at(dst_row, col) = v_smem.at(src_row, col);
+        paged_k_cache_dmem.paged_at(page_idx, PAGE_STRIDE, page_offset, col) =
+            k_smem.at(src_row, col);
+        paged_v_cache_dmem.paged_at(page_idx, PAGE_STRIDE, page_offset, col) =
+            v_smem.at(src_row, col);
       }
     }
 

@@ -17,6 +17,7 @@
 #include "norm_sm100.cuh"
 #include "tasks/ampere/mma.cuh"
 #include "tasks/common/common_header.cuh"
+#include "tasks/common/kv_tiles.h"
 // #include "../element_binary.cuh"
 // #include "../element_unary.cuh"
 // #include "../reduction.cuh"
@@ -40,6 +41,7 @@ template <typename T,
           int HEAD_DIM,
           int MAX_SEQ_LEN,
           int PAGE_SIZE,
+          int PAGE_STRIDE,
           int Q_LEN_OVERRIDE = 0,
           int TAIL_OFFSET = 0,
           // MAX_TOKENS = per-call query rows (= mbt). Must be >= mbt yet small
@@ -56,9 +58,7 @@ template <typename T,
           int ROTARY_DIM = HEAD_DIM,
           // Sliding-window attention. A query at absolute position p attends
           // to keys in (p - WINDOW_SIZE, p]. 0 = no window.
-          int WINDOW_SIZE = 0,
-          // Rows between consecutive pages. 0 = packed layout.
-          int PAGE_STRIDE_ROWS = 0>
+          int WINDOW_SIZE = 0>
 __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     void const *qkv_ptr,
     void *paged_k_cache_ptr,
@@ -79,12 +79,12 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     float k_eps,
     // Attention sinks: NUM_QO_PER_KV learned logits, one per query head of
     // this task's KV head. nullptr = no sinks.
-    void const *sink_ptr = nullptr) {
+    void const *sink_ptr = nullptr,
+    // Absolute page of each segment's first entry. nullptr = page 0.
+    int const *paged_kv_first_page_buffer_ptr = nullptr,
+    int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   constexpr int CONSUMER_WARPGROUP_SYNC_BARRIER_ID = 6;
   constexpr int ROTARY_SYNC_BARRIER_ID = 7;
-  // Stride between consecutive pages of K or V.
-  constexpr int PAGE_STRIDE =
-      PAGE_STRIDE_ROWS > 0 ? PAGE_STRIDE_ROWS : PAGE_SIZE;
   cutlass::arch::NamedBarrier wg_barrier(
       NUM_THREADS, /*bar-id*/ CONSUMER_WARPGROUP_SYNC_BARRIER_ID);
   if (threadIdx.x < NUM_THREADS) {
@@ -98,7 +98,7 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     // [max_num_pages, page_size, num_kv_heads, head_dim]
 
     constexpr int CP_CHUNK_SIZE = 16 / sizeof(T);
-    constexpr int KV_TILE_SIZE = 64;
+    constexpr int KV_TILE_SIZE = KV_TILE_SM100;
     // NOTE(Jinchen): we use m16n16k16 mma to compute matrix multiplication
     constexpr int MMA_ITERS_M = (MAX_TOKENS * NUM_QO_PER_KV + 15) / 16;
 
@@ -123,8 +123,13 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     // allocated before the request is processed, while the real data is copied
     // into the corresponding pages after that
     int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-    int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
-    int const num_pages = last_page_pos - first_page_pos;
+    int const last_page_pos = kv_segment_end(
+        paged_kv_indptr_buffer_ptr, paged_kv_num_pages_buffer_ptr, request_id);
+    int const first_page =
+        (WINDOW_SIZE > 0 && paged_kv_first_page_buffer_ptr != nullptr)
+            ? paged_kv_first_page_buffer_ptr[request_id]
+            : 0;
+    int const num_pages = first_page + last_page_pos - first_page_pos;
     int const seq_len = (num_pages - 1) * PAGE_SIZE +
                         paged_kv_last_page_len_buffer_ptr[request_id] -
                         TAIL_OFFSET;
@@ -137,8 +142,10 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
             ? max(seq_len - num_tokens - WINDOW_SIZE + 1, 0) / KV_TILE_SIZE
             : 0;
 
-    // Page indices are read directly from global memory (L2-cached)
-    int const *page_indices = paged_kv_indices_buffer_ptr + first_page_pos;
+    // Page indices are read directly from global memory (L2-cached),
+    // indexed by absolute page number.
+    int const *page_indices =
+        paged_kv_indices_buffer_ptr + first_page_pos - first_page;
     wg_barrier.arrive_and_wait();
 
     T const *__restrict__ d_q =
@@ -266,6 +273,8 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     // Currently assume that PAGE_SIZE is a multiplier of KV_TILE_SIZE
     // so that we access a single page in one iteration
     static_assert(PAGE_SIZE % KV_TILE_SIZE == 0);
+    static_assert(WINDOW_SIZE <= 0 || KV_TILE_SIZE == KV_WINDOW_TILE,
+                  "a windowed kernel must tile at MPK_KV_WINDOW_TILE");
 
 #pragma unroll
     for (int chunk_idx = threadIdx.x;
@@ -291,11 +300,12 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
         // int page_idx = page_indices[(dst_row + cp_finished_seq_len) /
         // PAGE_SIZE];
         int page_offset = (dst_row + cp_finished_seq_len) % PAGE_SIZE;
-        int src_row = page_idx_0 * PAGE_STRIDE + page_offset;
         load_smem(k_buffer_smem(dst_row, col),
-                  paged_k_cache_dmem(src_row, col));
+                  paged_k_cache_dmem.paged(
+                      page_idx_0, PAGE_STRIDE, page_offset, col));
         load_smem(v_buffer_smem(dst_row, col),
-                  paged_v_cache_dmem(src_row, col));
+                  paged_v_cache_dmem.paged(
+                      page_idx_0, PAGE_STRIDE, page_offset, col));
       } else {
         // load from QKV
         int src_row = dst_row + cp_finished_seq_len - (seq_len - num_tokens);
@@ -347,9 +357,12 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
             // int page_idx =
             //    page_indices[(dst_row + cp_finished_seq_len) / PAGE_SIZE];
             int page_offset = (dst_row + cp_finished_seq_len) % PAGE_SIZE;
-            int src_row = page_idx * PAGE_STRIDE + page_offset;
-            load_smem(k_smem(dst_row, col), paged_k_cache_dmem(src_row, col));
-            load_smem(v_smem(dst_row, col), paged_v_cache_dmem(src_row, col));
+            load_smem(k_smem(dst_row, col),
+                      paged_k_cache_dmem.paged(
+                          page_idx, PAGE_STRIDE, page_offset, col));
+            load_smem(v_smem(dst_row, col),
+                      paged_v_cache_dmem.paged(
+                          page_idx, PAGE_STRIDE, page_offset, col));
           } else {
             // load from QKV
             int src_row =
@@ -484,9 +497,10 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
           // / PAGE_SIZE];
           int page_offset = (token_idx + first_kv_token_to_process) % PAGE_SIZE;
           int src_row = (token_idx + first_kv_token_to_process) % KV_TILE_SIZE;
-          int dst_row = page_idx * PAGE_STRIDE + page_offset;
-          paged_k_cache_dmem.at(dst_row, col) = k_smem.at(src_row, col);
-          paged_v_cache_dmem.at(dst_row, col) = v_smem.at(src_row, col);
+          paged_k_cache_dmem.paged_at(page_idx, PAGE_STRIDE, page_offset, col) =
+              k_smem.at(src_row, col);
+          paged_v_cache_dmem.paged_at(page_idx, PAGE_STRIDE, page_offset, col) =
+              v_smem.at(src_row, col);
         }
       }
 

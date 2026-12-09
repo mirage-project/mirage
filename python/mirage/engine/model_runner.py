@@ -32,6 +32,9 @@ class RunnerConfig:
     max_num_batched_requests: int = 4
     max_num_batched_tokens: int = 8
     max_seq_length: int = 512
+    kv_budget: Optional[str] = "2GiB"
+    """KV cache size; None sizes the pool by max_num_pages instead."""
+
     max_num_pages: int = 16
     page_size: int = 4096
 
@@ -88,6 +91,7 @@ class ModelRunner:
             max_seq_length=config.max_seq_length,
             max_num_batched_requests=config.max_num_batched_requests,
             max_num_batched_tokens=config.max_num_batched_tokens,
+            kv_budget=config.kv_budget,
             max_num_pages=config.max_num_pages,
             page_size=config.page_size,
             pinned_ring_capacity=config.pinned_ring_capacity,
@@ -178,10 +182,6 @@ class ModelRunner:
             num_new_tokens=torch.ones(n_req, dtype=torch.int32, device="cuda"),
             prompt_lengths=torch.zeros(n_req, dtype=torch.int32, device="cuda"),
             qo_indptr_buffer=torch.zeros(n_req + 1, dtype=torch.int32, device="cuda"),
-            paged_kv_indptr_buffer=torch.zeros(n_req + 1, dtype=torch.int32, device="cuda"),
-            paged_kv_indices_buffer=torch.zeros(config.max_num_pages, dtype=torch.int32, device="cuda"),
-            paged_kv_last_page_len_buffer=torch.zeros(n_req, dtype=torch.int32, device="cuda"),
-            paged_kv_indices_snapshot=torch.zeros(config.max_num_pages, dtype=torch.int32, device="cuda"),
             # Pinned ring buffers for CPU↔GPU communication.  pin_memory()
             # gives a stable physical address so no DMA copy is needed.
             pinned_req_ready=torch.zeros(cap, dtype=torch.int32).pin_memory(),

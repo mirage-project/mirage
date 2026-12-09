@@ -438,25 +438,34 @@ struct RuntimeConfig {
 #ifndef MPK_NUM_KV_GROUPS
 #define MPK_NUM_KV_GROUPS 1
 #endif
+// A model with no paged KV declares zero groups.
+#define MPK_NUM_KV_GROUPS_ARRAY (MPK_NUM_KV_GROUPS > 0 ? MPK_NUM_KV_GROUPS : 1)
 // Tokens per KV tile in the windowed attention kernel.
 #ifndef MPK_KV_WINDOW_TILE
 #define MPK_KV_WINDOW_TILE 64
 #endif
-  int *paged_kv_indptr_buffer[MPK_NUM_KV_GROUPS];    // Metadata for LLM serving
-                                                     // (paged attention)
-  int *paged_kv_indices_buffer[MPK_NUM_KV_GROUPS];   // Metadata for LLM serving
-                                                     // (paged attention)
-  int *paged_kv_indices_snapshot[MPK_NUM_KV_GROUPS]; // Scheduler snapshot for
-                                                     // in-place compaction
+  int *paged_kv_indptr_buffer[MPK_NUM_KV_GROUPS];  // Metadata for LLM serving
+                                                   // (paged attention)
+  int *paged_kv_indices_buffer[MPK_NUM_KV_GROUPS]; // Metadata for LLM serving
+                                                   // (paged attention)
+  // Live pages per batch slot; nullptr with a dense CSR table.
+  int *paged_kv_num_pages_buffer[MPK_NUM_KV_GROUPS];
   int *paged_kv_last_page_len_buffer[MPK_NUM_KV_GROUPS]; // Metadata for LLM
                                                          // serving
-  int kv_group_block_sizes[MPK_NUM_KV_GROUPS];           // Set at init, used by
-                                                         // prepare_next_batch
+  // Absolute page of a segment's first entry; nonzero only with a window.
+  int *paged_kv_first_page_buffer[MPK_NUM_KV_GROUPS];
+  int kv_group_block_sizes[MPK_NUM_KV_GROUPS]; // Set at init, used by
+                                               // prepare_next_batch
   // Sliding-window length in tokens per group, 0 = full attention.
   int kv_group_window_sizes[MPK_NUM_KV_GROUPS];
+  // Index-buffer entries each batch slot owns.
+  int kv_group_slot_capacity[MPK_NUM_KV_GROUPS];
+  // Pages one request needs at max_seq_length, over all groups.
+  int kv_worst_case_pages_per_request;
 #ifdef MPK_KV_EVENT_LOG
   // Allocator event debug log: [0] = record count, then 4-int records
-  // (type, group, row, page_id) with type 1=ALLOC, 2=FREE, 3=ITER. Written
+  // (type, group, row, page_id) with type 1=ALLOC, 2=FREE, 3=ITER, 4=MOVE
+  // (row = old slot, page_id = new slot). Written
   // single-threaded from prepare_next_batch.
   int *kv_event_log;
 #endif
