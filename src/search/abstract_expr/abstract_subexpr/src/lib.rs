@@ -181,3 +181,12 @@ pub extern "C" fn egg_equiv(subexprs: *const *const c_char, len: c_int) -> *mut 
 
     Box::into_raw(boxed) as *mut bool
 }
+
+/// Releases the array returned by `egg_equiv`; `len` must match that call.
+#[no_mangle]
+pub extern "C" fn egg_equiv_free(results: *mut bool, len: c_int) {
+    if !results.is_null() {
+        let slice = std::ptr::slice_from_raw_parts_mut(results, len as usize);
+        drop(unsafe { Box::from_raw(slice) });
+    }
+}
