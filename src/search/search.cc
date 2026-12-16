@@ -346,6 +346,7 @@ void KernelGraphGenerator::generate_next_operator(
         }
         while (c.tb_graph->operators.back()->op_type ==
                type::TBOperatorType::TB_OUTPUT_OP) {
+          delete c.tb_graph->operators.back();
           c.tb_graph->operators.pop_back();
         }
       }

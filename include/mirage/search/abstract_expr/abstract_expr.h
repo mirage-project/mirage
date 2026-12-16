@@ -20,6 +20,8 @@ struct KVPair {
 
 void get_egraph(char const *expr);
 bool *egg_equiv(char const **inputs, int len);
+// Releases the array returned by egg_equiv; len must match that call.
+void egg_equiv_free(bool *results, int len);
 }
 
 namespace mirage {

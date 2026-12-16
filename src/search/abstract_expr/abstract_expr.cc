@@ -43,6 +43,7 @@ std::vector<bool> subexpr_to_final_expr(
     results.push_back(results_in_raw_array[i]);
   }
 
+  egg_equiv_free(results_in_raw_array, static_cast<int>(exprs.size()));
   delete[] exprs_c_str;
 
   return results;
