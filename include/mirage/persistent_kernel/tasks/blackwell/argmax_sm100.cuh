@@ -75,6 +75,9 @@ __device__ __forceinline__ void block_reduce_max_idx_sm100(T &val,
       idx = block_max_idx;
     }
   }
+  // The caller loops over rows using the same shared-memory reduction buffers.
+  // Wait until warp 0 has read them before the next row writes.
+  wg_barrier.arrive_and_wait();
 }
 
 template <typename T,
