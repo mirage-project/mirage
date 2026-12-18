@@ -1973,6 +1973,9 @@ extern "C" void launch_persistent_kernel(cudaStream_t default_stream) {
     cudaEventRecord(global_runtime_config.prepare_done_event, default_stream);
     // cudaDeviceSynchronize();
 #ifdef USE_NVSHMEM
+    // The host barrier alone does not order the queued counter resets on
+    // every rank. Wait for this rank's reset before a peer can signal it.
+    cudaStreamSynchronize(default_stream);
     nvshmem_barrier_all();
 #endif
   }
