@@ -235,6 +235,8 @@ __device__ __forceinline__ void
     }
     __syncthreads();
 
+    // When a sequence fits in one KV chunk, kv_idx == 0 is also the last
+    // chunk; the q and k transform branches must both run.
     if (qk_norm) {
       if (kv_idx == 0) {
         // q_norm && rope
@@ -248,7 +250,8 @@ __device__ __forceinline__ void
             rotary_emd,
             static_cast<T const *>(cos_ptr) + (seq_len - 1) * HEAD_DIM,
             static_cast<T const *>(sin_ptr) + (seq_len - 1) * HEAD_DIM);
-      } else if (kv_idx == num_iterations - 1) {
+      }
+      if (kv_idx == num_iterations - 1) {
         // knorm && rope
         rms_norm<T, KSmem, NUM_KV_HEADS, HEAD_DIM>(
             k_cache_smem,
@@ -269,7 +272,8 @@ __device__ __forceinline__ void
             static_cast<T const *>(cos_ptr) + (seq_len - 1) * HEAD_DIM,
             static_cast<T const *>(sin_ptr) + (seq_len - 1) * HEAD_DIM,
             0);
-      } else if (rotary_emd && kv_idx == num_iterations - 1) {
+      }
+      if (rotary_emd && kv_idx == num_iterations - 1) {
         // k rope
         rotary_embedding<T, KSmem, NUM_KV_HEADS, 1, HEAD_DIM>(
             k_cache_smem,
