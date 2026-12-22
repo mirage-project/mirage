@@ -585,6 +585,12 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
           paged_v_cache_dmem.at(dst_row, col) = v_smem.at(src_row, col);
         }
       }
+      // Q/K norm and RoPE above wrote Q and K in shared memory through the
+      // generic proxy; the WGMMA below reads them through the async proxy.
+      async_proxy_fence();
+      wg_sync<THREADS_PER_WARPGROUP * CONSUMER_WARPGROUPS>(
+          CONSUMER_WARPGROUP_SYNC_BARRIER_ID);
+
       // compute X = QK^T
       // NOTE(Yu): we use m64n64k16 mma atom, and wrapped it as m64n64kK mma,
       // i.e. we don't need to iterate over k explicitly
