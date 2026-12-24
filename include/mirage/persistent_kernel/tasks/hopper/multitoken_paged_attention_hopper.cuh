@@ -16,6 +16,7 @@
 #pragma once
 #include "../common/copy_sm80.cuh"
 #include "../common/dmem_layout.cuh"
+#include <math_constants.h>
 // #include "../element_binary.cuh"
 // #include "../element_unary.cuh"
 // #include "../mma.cuh"
@@ -92,6 +93,7 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
 
   // the scale factor for normalization in softmax
   float const sm_scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM)) * log2e;
+  float const neg_inf = -CUDART_INF_F;
 
   int warp_idx = warp_id();
   int lane_idx = lane_id();
@@ -120,6 +122,7 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
   }
   int const finished_seq_len = global_seq_len - num_tokens;
   int kv_cache_offset = PARTITION_KV ? kv_idx * SEQ_LEN : 0;
+  int const causal_offset = finished_seq_len - kv_cache_offset;
 
   // Load the paged KV indices into shared memory
   __shared__ __align__(16) int page_indices[MAX_PAGES_PER_REQUEST];
@@ -428,14 +431,14 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
     float m_local[MMA_ITERS_M][2];
 #pragma unroll
     for (int m = 0; m < MMA_ITERS_M; m++) {
-      m_local[m][0] = -inf;
-      m_local[m][1] = -inf;
+      m_local[m][0] = neg_inf;
+      m_local[m][1] = neg_inf;
     }
     float d[MMA_ITERS_M][2];
 #pragma unroll
     for (int m = 0; m < MMA_ITERS_M; m++) {
-      d[m][0] = 1.f;
-      d[m][1] = 1.f;
+      d[m][0] = 0.f;
+      d[m][1] = 0.f;
     }
 
     float o[MMA_ITERS_M][HEAD_DIM / 64][32];
@@ -629,8 +632,8 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
           int token_idx = row / NUM_QO_PER_KV;
           bool is_valid =
               (row < num_tokens * NUM_QO_PER_KV) &&
-              (col + iter * KV_TILE_SIZE <= token_idx + seq_len - num_tokens);
-          x_frag_f[m][frag_idx] = is_valid ? x_frag_f[m][frag_idx] : -inf;
+              (col + iter * KV_TILE_SIZE <= token_idx + causal_offset);
+          x_frag_f[m][frag_idx] = is_valid ? x_frag_f[m][frag_idx] : neg_inf;
           m_local[m][(frag_idx & 0x3) >> 1] =
               max(m_local[m][(frag_idx & 0x3) >> 1], x_frag_f[m][frag_idx]);
         }
@@ -647,10 +650,13 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
       float rescale[MMA_ITERS_M][2];
 #pragma unroll
       for (int m = 0; m < MMA_ITERS_M; m++) {
-        rescale[m][0] =
-            ptx_exp2(m_prev[m][0] * sm_scale - m_local[m][0] * sm_scale);
-        rescale[m][1] =
-            ptx_exp2(m_prev[m][1] * sm_scale - m_local[m][1] * sm_scale);
+        // Empty rows use a finite shift so their rescale is exp2(-infinity).
+        rescale[m][0] = ptx_exp2(
+            m_prev[m][0] * sm_scale -
+            (m_local[m][0] == neg_inf ? 0.f : m_local[m][0] * sm_scale));
+        rescale[m][1] = ptx_exp2(
+            m_prev[m][1] * sm_scale -
+            (m_local[m][1] == neg_inf ? 0.f : m_local[m][1] * sm_scale));
       }
 
       // update d: get partial sum
@@ -662,7 +668,7 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
 #pragma unroll
         for (int frag_idx = 0; frag_idx < 32; frag_idx++) {
           x_frag_f[m][frag_idx] =
-              x_frag_f[m][frag_idx] != -inf
+              x_frag_f[m][frag_idx] != neg_inf
                   ? ptx_exp2(x_frag_f[m][frag_idx] * sm_scale -
                              m_local[m][(frag_idx & 0x3) >> 1] * sm_scale)
                   : 0.f;
@@ -720,8 +726,8 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
     // write intermediate results to buffer in shared memory
 #pragma unroll
     for (int m = 0; m < MMA_ITERS_M; m++) {
-      m_local[m][0] *= m_local[m][0] != -inf ? sm_scale : 1.f;
-      m_local[m][1] *= m_local[m][1] != -inf ? sm_scale : 1.f;
+      m_local[m][0] *= sm_scale;
+      m_local[m][1] *= sm_scale;
       s_m_buffer[m * CONSUMER_WARPGROUPS * THREADS_PER_WARPGROUP * 2 +
                  threadIdx.x * 2] = m_local[m][0];
       s_m_buffer[m * CONSUMER_WARPGROUPS * THREADS_PER_WARPGROUP * 2 +
@@ -755,8 +761,8 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
 
       int frag_idx = ((col % 64) / 8) * 4 + ((row % 16) / 8) * 2 + (col % 2);
 
-      float m_global = -inf;
-      float d_global = 1.f;
+      float m_global = neg_inf;
+      float d_global = 0.f;
       float o_global = 0.f;
 
       int md_smem_offset = (row / 64) * CONSUMER_WARPGROUPS *
@@ -772,7 +778,9 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
                             + mma_iter_n * 32 // mma iter n
                             + frag_idx];
 
-      o_smem.at(row, col) = bfloat16(o_global / d_global);
+      // Entirely masked split-KV rows contribute zero with LSE = -infinity.
+      o_smem.at(row, col) =
+          bfloat16(o_global / (d_global == 0.f ? 1.f : d_global));
     }
     wg_sync<THREADS_PER_WARPGROUP * CONSUMER_WARPGROUPS>(
         CONSUMER_WARPGROUP_SYNC_BARRIER_ID);
